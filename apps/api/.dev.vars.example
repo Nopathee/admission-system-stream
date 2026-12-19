@@ -4,4 +4,6 @@ HASH_PEPPER=dev-pepper-change-me
 WEBHOOK_SECRET=dev-webhook-secret
 MOCK_BANK_API_KEY=dev-mock-bank-key
 TURNSTILE_SECRET=1x0000000000000000000000000000000AA
-CF_AE_TOKEN=dev-ae-token
+# Analytics Engine SQL API token (Account Analytics Read). Leave empty in local dev: trends report
+# unavailable and the error-rate alert is skipped.
+CF_AE_TOKEN=

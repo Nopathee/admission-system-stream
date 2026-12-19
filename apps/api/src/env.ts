@@ -16,10 +16,14 @@ export interface Env {
   PROMPTPAY_BILLER_ID: string;
   PAYMENT_TTL_MINUTES: string;
   OTP_TTL_MINUTES: string;
+  /** Where checkAlerts emails alerts (via the dev-inbox mailer). */
   ALERT_EMAIL: string;
   ACCESS_TEAM_DOMAIN: string;
   ACCESS_AUD: string;
-  CF_ACCOUNT_ID: string;
+  /** Account of the Analytics Engine SQL API. Empty/unset (local dev) → trends unavailable, error-rate alert skipped. */
+  CF_ACCOUNT_ID?: string;
+  /** Analytics Engine dataset METRICS writes to (the SQL API queries it by name). */
+  AE_DATASET: string;
 
   // secrets
   PII_KEY: string; // base64, 32 bytes
@@ -27,7 +31,8 @@ export interface Env {
   WEBHOOK_SECRET: string;
   MOCK_BANK_API_KEY: string;
   TURNSTILE_SECRET: string;
-  CF_AE_TOKEN: string;
+  /** API token with Account Analytics Read, for the AE SQL API. Unset → as CF_ACCOUNT_ID. */
+  CF_AE_TOKEN?: string;
 
   /** Test runner only (vitest bindings): JWKS JSON trusted instead of the team certs when ENVIRONMENT === 'test'. */
   ACCESS_TEST_JWKS?: string;

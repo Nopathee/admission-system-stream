@@ -7,6 +7,7 @@ import { adminProgramRoutes } from './programs';
 import { adminAuditRoutes } from './audit';
 import { adminInboxRoutes } from './inbox';
 import { adminDemoRoutes } from './demo';
+import { adminDashboardRoutes } from './dashboard';
 
 /**
  * Everything under /api/admin: a valid Access JWT of a staff member is required for every path
@@ -26,3 +27,4 @@ adminRoutes.route('/', adminProgramRoutes);
 adminRoutes.route('/', adminAuditRoutes);
 adminRoutes.route('/', adminInboxRoutes);
 adminRoutes.route('/', adminDemoRoutes);
+adminRoutes.route('/', adminDashboardRoutes);

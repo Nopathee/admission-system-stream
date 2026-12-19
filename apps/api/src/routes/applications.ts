@@ -5,6 +5,7 @@ import { applicationInputSchema, EDITABLE_STATUSES } from '@adm/shared';
 import type { ApplicationStatus } from '@adm/shared';
 import type { AppEnv } from '../env';
 import { applications, documents, programs, rounds } from '../db/schema';
+import { metric } from '../lib/metrics';
 import { ApiError } from '../lib/errors';
 import { readJson } from '../lib/body';
 import { encryptPII, randomCode } from '../lib/crypto';
@@ -143,6 +144,8 @@ applicationRoutes.post('/applications/:id/submit', async (c) => {
     { kind: 'applicant', applicantId: applicant.id },
     resubmit ? {} : { submittedAt: new Date().toISOString() },
   );
+  // Funnel counts first submissions only (a resubmit after RETURNED is the same application again).
+  if (!resubmit) metric(c.env, 'application_submitted', { route: '/applications/:id/submit' });
   return c.json(await applicationView(c.env, updated));
 });
 

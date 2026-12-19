@@ -16,10 +16,11 @@
     "PROMPTPAY_BILLER_ID": "010556999999901",
     "PAYMENT_TTL_MINUTES": "15",
     "OTP_TTL_MINUTES": "5",
-    "ALERT_EMAIL": "alerts@example.com",
+    "ALERT_EMAIL": "alerts@example.invalid",
     "ACCESS_TEAM_DOMAIN": "example.cloudflareaccess.com",
     "ACCESS_AUD": "dev-aud",
-    "CF_ACCOUNT_ID": "dev-account"
+    "CF_ACCOUNT_ID": "",
+    "AE_DATASET": "admission_metrics_dev"
   },
 
   "d1_databases": [
@@ -51,7 +52,8 @@
         "ALERT_EMAIL": "<fill-in>",
         "ACCESS_TEAM_DOMAIN": "<fill-in>",
         "ACCESS_AUD": "<fill-in>",
-        "CF_ACCOUNT_ID": "<fill-in>"
+        "CF_ACCOUNT_ID": "<fill-in>",
+        "AE_DATASET": "admission_metrics_staging"
       },
       "d1_databases": [
         { "binding": "DB", "database_name": "admission-staging", "database_id": "<fill-in>", "migrations_dir": "migrations" }
@@ -81,7 +83,8 @@
         "ALERT_EMAIL": "<fill-in>",
         "ACCESS_TEAM_DOMAIN": "<fill-in>",
         "ACCESS_AUD": "<fill-in>",
-        "CF_ACCOUNT_ID": "<fill-in>"
+        "CF_ACCOUNT_ID": "<fill-in>",
+        "AE_DATASET": "admission_metrics_production"
       },
       "d1_databases": [
         { "binding": "DB", "database_name": "admission-production", "database_id": "<fill-in>", "migrations_dir": "migrations" }

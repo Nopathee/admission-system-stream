@@ -8,6 +8,7 @@ import {
 } from '../src/cron/index';
 import { forfeitExpired } from '../src/services/rounds';
 import { all, q, resetStaffData, seedApplication } from './staff-helpers';
+import { counting } from './counting';
 
 const phase = async (id = 'r1') => (await q<{ phase: string }>('SELECT phase FROM rounds WHERE id = ?', id))?.phase;
 const status = async (id: string) => (await q<{ status: string }>('SELECT status FROM applications WHERE id = ?', id))!.status;
@@ -16,55 +17,6 @@ const status = async (id: string) => (await q<{ status: string }>('SELECT status
 const CLOSES_AT = new Date('2026-02-01T00:00:00Z');
 const CONFIRM_DEADLINE = new Date('2026-04-01T00:00:00Z');
 const plus = (d: Date, ms: number) => new Date(d.getTime() + ms);
-
-/**
- * Wraps an env so every binding call is counted the way the cron budget counts them: each D1 statement
- * execution (run/all/first/raw) or batch, and each queue send/sendBatch.
- */
-function counting(e: Env): { env: Env; calls: () => number } {
-  let n = 0;
-  const stmt = (s: D1PreparedStatement): D1PreparedStatement =>
-    new Proxy(s, {
-      get(t, p) {
-        if (p === 'bind') return (...a: unknown[]) => stmt(t.bind(...a));
-        const v = Reflect.get(t, p, t);
-        if (typeof v !== 'function') return v;
-        if (p === 'run' || p === 'all' || p === 'first' || p === 'raw') {
-          return (...a: unknown[]) => {
-            n++;
-            return (v as (...x: unknown[]) => unknown).apply(t, a);
-          };
-        }
-        return v.bind(t);
-      },
-    });
-  const db = new Proxy(e.DB, {
-    get(t, p) {
-      if (p === 'prepare') return (sql: string) => stmt(t.prepare(sql));
-      if (p === 'batch') {
-        return (s: D1PreparedStatement[]) => {
-          n++;
-          return t.batch(s);
-        };
-      }
-      const v = Reflect.get(t, p, t);
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  });
-  const queue = new Proxy(e.NOTIFY_QUEUE, {
-    get(t, p) {
-      const v = Reflect.get(t, p, t);
-      if (p === 'send' || p === 'sendBatch') {
-        return (...a: unknown[]) => {
-          n++;
-          return (v as (...x: unknown[]) => unknown).apply(t, a);
-        };
-      }
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  });
-  return { env: { ...e, DB: db, NOTIFY_QUEUE: queue }, calls: () => n };
-}
 
 /** n ADMITTED applications in r1 with one set-based insert per table (fast to seed in bulk). */
 async function seedAdmitted(n: number, prefix: string): Promise<void> {
@@ -83,7 +35,7 @@ describe('round cron (autoAdvanceRounds)', () => {
   beforeEach(() => resetStaffData({ phase: 'OPEN' }));
 
   it('is a cron job after the payment jobs; payment + rounds budgets fit the per-invocation limit (≤ 45)', () => {
-    expect(jobs.map((j) => j.name)).toEqual(['expirePayments', 'reconcilePayments', 'autoAdvanceRounds']);
+    expect(jobs.map((j) => j.name)).toEqual(['expirePayments', 'reconcilePayments', 'autoAdvanceRounds', 'checkAlerts']);
     expect(CRON_CALL_LIMIT).toBeLessThanOrEqual(45);
     expect(PAYMENT_CRON_CALL_BUDGET + ROUNDS_CRON_CALL_BUDGET).toBeLessThanOrEqual(CRON_CALL_LIMIT);
   });
@@ -108,6 +60,34 @@ describe('round cron (autoAdvanceRounds)', () => {
     expect(await status(a.appId)).toBe('VERIFIED');
     expect(sent).toHaveLength(0);
     expect(await all(`SELECT 1 FROM audit_logs`)).toHaveLength(0);
+  });
+
+  it('forfeit emails that fail to enqueue are surfaced as an email_enqueue_failed metric (count, no PII)', async () => {
+    await env.DB.prepare(`UPDATE rounds SET phase = 'ANNOUNCED'`).run();
+    const a = await seedApplication('ADMITTED');
+    const b = await seedApplication('ADMITTED');
+    const points: AnalyticsEngineDataPoint[] = [];
+    const e: Env = {
+      ...captureEnv().env,
+      NOTIFY_QUEUE: { sendBatch: async () => { throw new Error('queue down'); } } as unknown as Env['NOTIFY_QUEUE'],
+      METRICS: { writeDataPoint: (p?: AnalyticsEngineDataPoint) => void points.push(p ?? {}) },
+    };
+    const r = await autoAdvanceRounds(e, plus(CONFIRM_DEADLINE, 60_000));
+    expect(r.forfeited).toBe(2);
+    const failed = points.filter((p) => p.indexes?.[0] === 'email_enqueue_failed');
+    expect(failed).toHaveLength(1);
+    expect(failed[0]!.blobs?.[2]).toBe('autoAdvanceRounds');
+    expect(failed[0]!.doubles?.[2]).toBe(2);
+    for (const pii of [a.email, b.email, a.code, b.code]) expect(JSON.stringify(failed)).not.toContain(pii);
+  });
+
+  it('no failed emails → no email_enqueue_failed metric', async () => {
+    await env.DB.prepare(`UPDATE rounds SET phase = 'ANNOUNCED'`).run();
+    await seedApplication('ADMITTED');
+    const points: AnalyticsEngineDataPoint[] = [];
+    const e: Env = { ...captureEnv().env, METRICS: { writeDataPoint: (p?: AnalyticsEngineDataPoint) => void points.push(p ?? {}) } };
+    await autoAdvanceRounds(e, plus(CONFIRM_DEADLINE, 60_000));
+    expect(points.filter((p) => p.indexes?.[0] === 'email_enqueue_failed')).toHaveLength(0);
   });
 
   it('ANNOUNCED: before confirm_deadline nothing; after → every ADMITTED FORFEITED (system, emailed), round CLOSED', async () => {

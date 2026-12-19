@@ -11,6 +11,9 @@ async function probe(fn: () => Promise<unknown>): Promise<boolean> {
   }
 }
 
+/** Binding calls runHealthChecks makes: one each to D1, KV and R2. */
+export const HEALTH_CHECK_CALLS = 3;
+
 export async function runHealthChecks(env: Pick<Env, 'DB' | 'CACHE' | 'FILES'>): Promise<HealthResult> {
   const [d1, kv, r2] = await Promise.all([
     probe(() => env.DB.prepare('SELECT 1').first()),

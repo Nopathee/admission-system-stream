@@ -172,6 +172,26 @@ describe('applications', () => {
     expect((await req(e, a.cookie, 'POST', `/api/applications/${app.id}/submit`)).status).toBe(409);
   });
 
+  it('first submit emits application_submitted (no PII in the data point); resubmit does not', async () => {
+    const { env: base, sent } = captureEnv();
+    const points: AnalyticsEngineDataPoint[] = [];
+    const e: Env = { ...base, METRICS: { writeDataPoint: (p?: AnalyticsEngineDataPoint) => void points.push(p ?? {}) } };
+    const a = await loginAs(e, sent);
+    const app = (await (await req(e, a.cookie, 'POST', '/api/applications', input())).json()) as Json;
+    await env.DB.prepare(
+      `INSERT INTO documents (id,application_id,kind,r2_key,mime,size,created_at) VALUES ('d1',?,'PHOTO','k1','image/png',10,'x'),('d2',?,'TRANSCRIPT','k2','application/pdf',10,'x')`,
+    ).bind(app.id, app.id).run();
+    expect((await req(e, a.cookie, 'POST', `/api/applications/${app.id}/submit`)).status).toBe(200);
+    const submitted = points.filter((p) => p.indexes?.[0] === 'application_submitted');
+    expect(submitted).toHaveLength(1);
+    const text = JSON.stringify(submitted);
+    for (const pii of [VALID_ID_A, '0812345678', 'สมชาย', a.email, app.id]) expect(text).not.toContain(pii);
+
+    await env.DB.prepare(`UPDATE applications SET status='RETURNED' WHERE id=?`).bind(app.id).run();
+    expect((await req(e, a.cookie, 'POST', `/api/applications/${app.id}/submit`)).status).toBe(200);
+    expect(points.filter((p) => p.indexes?.[0] === 'application_submitted')).toHaveLength(1);
+  });
+
   it('submit in REVIEW phase: DRAFT → 409 ROUND_CLOSED; RETURNED → RESUBMIT allowed; result hidden until ANNOUNCED', async () => {
     const { env: e, sent } = captureEnv();
     const a = await loginAs(e, sent);

@@ -1,5 +1,11 @@
 import type { Env } from '../env';
+import { queryErrorRate } from '../lib/analytics';
+import type { ErrorRate } from '../lib/analytics';
+import { HEALTH_CHECK_CALLS, runHealthChecks } from '../lib/health';
+import type { HealthResult } from '../lib/health';
 import { metric } from '../lib/metrics';
+import { DevInboxMailer } from '../lib/notify';
+import type { Mailer } from '../lib/notify';
 import { getGateway } from '../payments/gateway';
 import { CANCEL_CALLS_PER_SIBLING, cancelSibling, siblingsOfPaid } from '../services/cancel-siblings';
 import type { Sibling } from '../services/cancel-siblings';
@@ -31,8 +37,9 @@ const CANCEL_RETRY_BATCH = 3;
 type Candidate = { id: string; ref: string; provider_ref: string };
 /**
  * Free plan: 50 subrequests per invocation, and we assume every binding call (D1 statement or batch,
- * queue send, service-binding fetch) counts. All cron jobs of one invocation together stay ≤ 45 (5 spare):
- * payments 30 + rounds ROUNDS_CRON_CALL_BUDGET (6) = 36, leaving 9 for later jobs (alerts).
+ * queue send, service-binding fetch, KV/R2 op, outbound fetch) counts. All cron jobs of one invocation
+ * together stay ≤ 45 (5 spare): payments 30 + rounds ROUNDS_CRON_CALL_BUDGET (6) + alerts
+ * ALERTS_CRON_CALL_BUDGET (9) = 45.
  */
 export const CRON_CALL_LIMIT = 45;
 /** The payment jobs keep to 30 so later cron jobs in the same invocation (round advance, alerts) have headroom. */
@@ -296,7 +303,10 @@ export type AdvanceResult = { roundId: string | null; action: 'NONE' | 'REVIEW' 
  * Never REVIEW → ANNOUNCED: announcing stays a staff action. Phase changes are guarded in SQL, so a
  * concurrent staff advance or a second cron run changes nothing twice.
  */
-export async function autoAdvanceRounds(env: Pick<Env, 'DB' | 'NOTIFY_QUEUE'>, now: Date): Promise<AdvanceResult> {
+export async function autoAdvanceRounds(
+  env: Pick<Env, 'DB' | 'NOTIFY_QUEUE' | 'METRICS' | 'ENVIRONMENT'>,
+  now: Date,
+): Promise<AdvanceResult> {
   const at = now.toISOString();
   const round = await env.DB.prepare(
     `SELECT id, phase FROM rounds
@@ -318,14 +328,126 @@ export async function autoAdvanceRounds(env: Pick<Env, 'DB' | 'NOTIFY_QUEUE'>, n
   }
 
   const r = await forfeitAdmitted(env, round.id, { kind: 'system' }, { limit: ROUND_FORFEIT_PER_RUN, closeAt: now });
+  // The forfeits are committed; emails that could not be enqueued are only logged there, so surface them.
+  if (r.emailsFailed > 0) metric(env, 'email_enqueue_failed', { label: 'autoAdvanceRounds', count: r.emailsFailed });
   return { roundId: round.id, action: 'FORFEIT', forfeited: r.forfeited, closed: r.closed };
 }
 
-/** Run in order every minute. Later tasks append (checkAlerts). */
+export type AlertKind = 'ERROR_RATE' | 'HEALTH_CHECK' | 'DEAD_LETTERS';
+const ALERT_KIND_COUNT = 3;
+/** checkAlerts runs from the every-minute cron only when the minute is a multiple of this. */
+export const ALERT_EVERY_MINUTES = 5;
+/** A firing condition does not open (or email) a new alert while one of its kind opened less than this ago is open. */
+export const ALERT_DEDUPE_MS = 15 * 60_000;
+/** Error-rate alert: 5xx / requests above this over the last 5 minutes… */
+const ERROR_RATE_THRESHOLD = 0.05;
+/** …with at least this many requests. */
+const ERROR_RATE_MIN_REQUESTS = 20;
+/**
+ * checkAlerts' worst case (every condition firing): health probes (D1 + KV + R2) + 1 AE SQL fetch + 1 D1
+ * read (new dead letters) + 1 D1 write batch + one dev-inbox insert per alert kind = 9.
+ */
+export const ALERTS_CRON_CALL_BUDGET = HEALTH_CHECK_CALLS + 1 + 1 + 1 + ALERT_KIND_COUNT;
+
+export type AlertDeps = {
+  /** Last-5-minute request / 5xx counts; null = unavailable (error-rate check skipped). Default: AE SQL API. */
+  errorRate?: (env: Env, now: Date) => Promise<ErrorRate | null>;
+  /** Default: runHealthChecks, the same probes as GET /api/health. */
+  health?: (env: Env) => Promise<HealthResult>;
+  /** Default: DevInboxMailer (the dev inbox), one send per opened alert. */
+  mailer?: Mailer;
+};
+
+export type AlertsResult = {
+  /** Kinds a new alert was opened (and emailed) for. */
+  opened: AlertKind[];
+  /** Kinds whose open alerts were resolved because the condition cleared. */
+  resolved: AlertKind[];
+  /** Kinds still firing but with an alert of that kind opened < 15 minutes ago and still open. */
+  deduped: AlertKind[];
+  errorRateAvailable: boolean;
+};
+
+/**
+ * Raises / resolves the monitoring alerts (no PII: messages hold only numbers and check names):
+ * - ERROR_RATE: 5xx > 5 % of ≥ 20 requests in the last 5 minutes (skipped, never resolved, while the
+ *   trend query is unavailable — e.g. CF_ACCOUNT_ID / CF_AE_TOKEN unset in local dev);
+ * - HEALTH_CHECK: the GET /api/health probes (D1, KV, R2) fail;
+ * - DEAD_LETTERS: dead_letters rows newer than the latest DEAD_LETTERS alert (whether open or not).
+ * A firing kind opens an alert unless one of its kind opened within 15 minutes is still open (guarded in
+ * SQL, so concurrent runs cannot both open one); each opened alert is emailed to ALERT_EMAIL as
+ * `[ALERT] {kind}`. A cleared condition resolves every open alert of its kind (no email). An email that
+ * fails is logged and skipped: the alert row (shown on the dashboard) is already committed.
+ */
+export async function checkAlerts(env: Env, now: Date, deps: AlertDeps = {}): Promise<AlertsResult> {
+  const at = now.toISOString();
+  const [health, rate] = await Promise.all([
+    (deps.health ?? runHealthChecks)(env),
+    (deps.errorRate ?? queryErrorRate)(env, now).catch(() => null),
+  ]);
+  const dl = await env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM dead_letters
+     WHERE created_at > COALESCE((SELECT MAX(created_at) FROM alerts WHERE kind = 'DEAD_LETTERS'), '')`,
+  ).first<{ n: number }>();
+  const newDeadLetters = Number(dl?.n ?? 0);
+
+  /** kind → message when firing, null when clear, undefined when unknown (leave as is). */
+  const state = new Map<AlertKind, string | null>();
+  if (rate) {
+    const firing = rate.requests >= ERROR_RATE_MIN_REQUESTS && rate.errors / rate.requests > ERROR_RATE_THRESHOLD;
+    const pct = rate.requests > 0 ? Math.round((rate.errors / rate.requests) * 1000) / 10 : 0;
+    state.set('ERROR_RATE', firing ? `errors=${rate.errors} requests=${rate.requests} rate=${pct}% window=5m` : null);
+  }
+  const failing = Object.entries(health.checks).filter(([, ok]) => !ok).map(([k]) => k);
+  state.set('HEALTH_CHECK', health.ok ? null : `failing=${failing.join(',') || 'unknown'}`);
+  state.set('DEAD_LETTERS', newDeadLetters > 0 ? `new=${newDeadLetters}` : null);
+
+  const out: AlertsResult = { opened: [], resolved: [], deduped: [], errorRateAvailable: rate !== null };
+  const dedupeSince = new Date(now.getTime() - ALERT_DEDUPE_MS).toISOString();
+  const entries = [...state.entries()];
+  const stmts = entries.map(([kind, message]) =>
+    message === null
+      ? env.DB.prepare(`UPDATE alerts SET resolved_at = ? WHERE kind = ? AND resolved_at IS NULL`).bind(at, kind)
+      : env.DB.prepare(
+          `INSERT INTO alerts (id, kind, message, created_at) SELECT ?, ?, ?, ?
+           WHERE NOT EXISTS (SELECT 1 FROM alerts WHERE kind = ? AND resolved_at IS NULL AND created_at > ?)`,
+        ).bind(crypto.randomUUID(), kind, message, at, kind, dedupeSince),
+  );
+  const results = await env.DB.batch(stmts);
+  const opened: [AlertKind, string][] = [];
+  for (const [i, [kind, message]] of entries.entries()) {
+    const changed = (results[i]?.meta.changes ?? 0) > 0;
+    if (message === null) {
+      if (changed) out.resolved.push(kind);
+    } else if (changed) {
+      out.opened.push(kind);
+      opened.push([kind, message]);
+    } else {
+      out.deduped.push(kind);
+    }
+  }
+
+  const mailer = deps.mailer ?? new DevInboxMailer(env.DB);
+  for (const [kind, message] of opened) {
+    if (!env.ALERT_EMAIL) break;
+    try {
+      await mailer.send({ to: env.ALERT_EMAIL, subject: `[ALERT] ${kind}`, text: `kind: ${kind}\n${message}\ntime: ${at}\n` });
+    } catch (err) {
+      console.error(JSON.stringify({ level: 'error', msg: 'alert_email_failed', kind, errorName: (err as Error).name }));
+    }
+  }
+  return out;
+}
+
+/** Run in order every minute. */
 export const jobs: CronJob[] = [
   { name: 'expirePayments', run: expirePayments },
   { name: 'reconcilePayments', run: (env, now) => reconcilePayments(env, now) },
   { name: 'autoAdvanceRounds', run: autoAdvanceRounds },
+  {
+    name: 'checkAlerts',
+    run: async (env, now) => (now.getUTCMinutes() % ALERT_EVERY_MINUTES === 0 ? checkAlerts(env, now) : null),
+  },
 ];
 
 export async function runScheduled(controller: ScheduledController, env: Env): Promise<void> {
