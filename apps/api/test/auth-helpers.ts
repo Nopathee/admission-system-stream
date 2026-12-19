@@ -79,3 +79,13 @@ export function sidCookie(res: Response): string {
 export function wrongCode(code: string): string {
   return code === '000000' ? '111111' : '000000';
 }
+
+/** Logs a fresh applicant in through the real OTP flow; returns the session cookie. */
+export async function loginAs(e: Env, sent: EmailMessage[], email: string = freshEmail()): Promise<{ email: string; cookie: string }> {
+  const ip = freshIp();
+  await requestOtp(e, email, ip);
+  const code = codeFrom(sent.at(-1)!);
+  const res = await verify(e, email, code, ip);
+  if (res.status !== 200) throw new Error(`login failed: ${res.status}`);
+  return { email, cookie: sidCookie(res) };
+}

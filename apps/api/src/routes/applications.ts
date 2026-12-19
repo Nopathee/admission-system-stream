@@ -1,0 +1,146 @@
+import { Hono } from 'hono';
+import { drizzle } from 'drizzle-orm/d1';
+import { and, eq } from 'drizzle-orm';
+import { applicationInputSchema, EDITABLE_STATUSES } from '@adm/shared';
+import type { ApplicationStatus } from '@adm/shared';
+import type { AppEnv } from '../env';
+import { applications, documents, programs, rounds } from '../db/schema';
+import { ApiError } from '../lib/errors';
+import { readJson } from '../lib/body';
+import { encryptPII, randomCode } from '../lib/crypto';
+import { applicantAuth } from '../middleware/applicant-auth';
+import {
+  applicationView, applyTransition, assertNationalIdFree, currentRound, nationalIdHash, ownedApplication,
+} from '../services/applications';
+
+export const applicationRoutes = new Hono<AppEnv>();
+applicationRoutes.use('/applications', applicantAuth);
+applicationRoutes.use('/applications/*', applicantAuth);
+
+const patchSchema = applicationInputSchema.partial();
+
+async function assertProgramActive(db: D1Database, programId: string): Promise<void> {
+  const [p] = await drizzle(db).select({ active: programs.active }).from(programs).where(eq(programs.id, programId)).limit(1);
+  if (!p || !p.active) throw new ApiError(400, 'INVALID_PROGRAM');
+}
+
+function isUniqueViolation(e: unknown): boolean {
+  return e instanceof Error && /UNIQUE|constraint/i.test(`${e.message} ${(e.cause as Error | undefined)?.message ?? ''}`);
+}
+
+applicationRoutes.post('/applications', async (c) => {
+  const input = await readJson(c, applicationInputSchema);
+  const applicant = c.get('applicant');
+  const round = await currentRound(c.env);
+  if (!round || round.phase !== 'OPEN') throw new ApiError(409, 'ROUND_CLOSED');
+  await assertProgramActive(c.env.DB, input.programId);
+
+  const db = drizzle(c.env.DB);
+  const [mine] = await db
+    .select({ id: applications.id })
+    .from(applications)
+    .where(and(eq(applications.roundId, round.id), eq(applications.applicantId, applicant.id)))
+    .limit(1);
+  if (mine) throw new ApiError(409, 'ALREADY_APPLIED');
+  const hash = await nationalIdHash(c.env, input.nationalId);
+  await assertNationalIdFree(c.env, round.id, hash);
+
+  const id = crypto.randomUUID();
+  try {
+    await db.insert(applications).values({
+      id,
+      code: randomCode('APP', 8),
+      roundId: round.id,
+      applicantId: applicant.id,
+      programId: input.programId,
+      status: 'DRAFT',
+      firstName: input.firstName,
+      lastName: input.lastName,
+      nationalIdEnc: await encryptPII(c.env, input.nationalId),
+      nationalIdHash: hash,
+      phone: input.phone,
+      updatedAt: new Date().toISOString(),
+    });
+  } catch (e) {
+    // Lost a race against the unique indexes.
+    if (isUniqueViolation(e)) {
+      const [again] = await db.select({ id: applications.id }).from(applications)
+        .where(and(eq(applications.roundId, round.id), eq(applications.applicantId, applicant.id))).limit(1);
+      throw new ApiError(409, again ? 'ALREADY_APPLIED' : 'DUPLICATE_NATIONAL_ID');
+    }
+    throw e;
+  }
+  const row = await ownedApplication(c.env, id, applicant.id);
+  return c.json(await applicationView(c.env, row), 201);
+});
+
+applicationRoutes.get('/applications/mine', async (c) => {
+  const round = await currentRound(c.env);
+  if (!round) return c.json(null);
+  const [row] = await drizzle(c.env.DB)
+    .select()
+    .from(applications)
+    .where(and(eq(applications.roundId, round.id), eq(applications.applicantId, c.get('applicant').id)))
+    .limit(1);
+  if (!row) return c.json(null);
+  return c.json(await applicationView(c.env, row));
+});
+
+applicationRoutes.patch('/applications/:id', async (c) => {
+  const applicant = c.get('applicant');
+  const row = await ownedApplication(c.env, c.req.param('id'), applicant.id);
+  if (!EDITABLE_STATUSES.includes(row.status as ApplicationStatus)) throw new ApiError(409, 'NOT_EDITABLE');
+  const input = await readJson(c, patchSchema);
+
+  const patch: Partial<typeof applications.$inferInsert> = { updatedAt: new Date().toISOString() };
+  if (input.firstName !== undefined) patch.firstName = input.firstName;
+  if (input.lastName !== undefined) patch.lastName = input.lastName;
+  if (input.phone !== undefined) patch.phone = input.phone;
+  if (input.programId !== undefined) {
+    await assertProgramActive(c.env.DB, input.programId);
+    patch.programId = input.programId;
+  }
+  if (input.nationalId !== undefined) {
+    const hash = await nationalIdHash(c.env, input.nationalId);
+    await assertNationalIdFree(c.env, row.roundId, hash, row.id);
+    patch.nationalIdHash = hash;
+    patch.nationalIdEnc = await encryptPII(c.env, input.nationalId);
+  }
+  try {
+    // Status guard keeps a concurrent submit from being edited underneath.
+    const res = await drizzle(c.env.DB)
+      .update(applications)
+      .set(patch)
+      .where(and(eq(applications.id, row.id), eq(applications.status, row.status)))
+      .returning({ id: applications.id });
+    if (res.length === 0) throw new ApiError(409, 'NOT_EDITABLE');
+  } catch (e) {
+    if (isUniqueViolation(e)) throw new ApiError(409, 'DUPLICATE_NATIONAL_ID');
+    throw e;
+  }
+  return c.json(await applicationView(c.env, await ownedApplication(c.env, row.id, applicant.id)));
+});
+
+applicationRoutes.post('/applications/:id/submit', async (c) => {
+  const applicant = c.get('applicant');
+  const row = await ownedApplication(c.env, c.req.param('id'), applicant.id);
+  if (!EDITABLE_STATUSES.includes(row.status as ApplicationStatus)) throw new ApiError(409, 'NOT_EDITABLE');
+
+  const docs = await drizzle(c.env.DB).select({ kind: documents.kind }).from(documents).where(eq(documents.applicationId, row.id));
+  const kinds = new Set(docs.map((d) => d.kind));
+  if (!kinds.has('PHOTO') || !kinds.has('TRANSCRIPT')) throw new ApiError(400, 'MISSING_DOCUMENTS');
+
+  const [round] = await drizzle(c.env.DB).select().from(rounds).where(eq(rounds.id, row.roundId)).limit(1);
+  const phase = round?.phase;
+  const resubmit = row.status === 'RETURNED';
+  if (!(phase === 'OPEN' || (resubmit && phase === 'REVIEW'))) throw new ApiError(409, 'ROUND_CLOSED');
+
+  const updated = await applyTransition(
+    c.env,
+    row.id,
+    resubmit ? 'RESUBMIT' : 'SUBMIT',
+    { kind: 'applicant', applicantId: applicant.id },
+    resubmit ? {} : { submittedAt: new Date().toISOString() },
+  );
+  return c.json(await applicationView(c.env, updated));
+});

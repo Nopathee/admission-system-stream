@@ -5,6 +5,9 @@ import { securityHeaders } from './middleware/security-headers';
 import { onError, onNotFound } from './lib/errors';
 import { health } from './routes/health';
 import { auth } from './routes/auth';
+import { publicRoutes } from './routes/public';
+import { applicationRoutes } from './routes/applications';
+import { documentRoutes } from './routes/documents';
 import { originCheck } from './middleware/origin-check';
 import { handleDeadLetterBatch, handleNotifyBatch } from './lib/notify';
 
@@ -18,6 +21,9 @@ app.use('/api/*', originCheck);
 
 app.route('/api', health);
 app.route('/api', auth);
+app.route('/api', publicRoutes);
+app.route('/api', applicationRoutes);
+app.route('/api', documentRoutes);
 
 export default {
   fetch: app.fetch,

@@ -1,0 +1,204 @@
+import { describe, it, expect, beforeEach } from 'vitest';
+import { env } from 'cloudflare:test';
+import './helpers';
+import { captureEnv, fetchApp, loginAs, postJson, WEB } from './auth-helpers';
+import type { Env } from '../src/env';
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Json = Record<string, any>;
+
+const VALID_ID_A = '1101700230708';
+const VALID_ID_B = '3100600123450';
+
+function mkId(first12: string): string {
+  let sum = 0;
+  for (let i = 0; i < 12; i++) sum += Number(first12[i]) * (13 - i);
+  return first12 + String((11 - (sum % 11)) % 10);
+}
+
+const input = (over: Json = {}) => ({
+  firstName: 'สมชาย',
+  lastName: 'ใจดี',
+  nationalId: VALID_ID_A,
+  phone: '0812345678',
+  programId: 'prog-cs',
+  ...over,
+});
+
+async function resetData() {
+  for (const t of ['documents', 'applications', 'audit_logs', 'rounds', 'programs', 'reviews', 'payments']) {
+    await env.DB.prepare(`DELETE FROM ${t}`).run();
+  }
+  const keys = await env.FILES.list();
+  for (const o of keys.objects) await env.FILES.delete(o.key);
+  await env.CACHE.delete('programs:active');
+  await env.DB.prepare(`INSERT INTO programs (id, faculty, name, fee_satang, seats, active) VALUES ('prog-cs','วิทยาศาสตร์','วิทยาการคอมพิวเตอร์',50000,100,1),('prog-off','วิทยาศาสตร์','ปิดรับ',50000,10,0)`).run();
+  await setRound('OPEN');
+}
+
+export async function setRound(phase: string) {
+  await env.DB.prepare('DELETE FROM rounds').run();
+  await env.DB.prepare(
+    `INSERT INTO rounds (id, name, opens_at, closes_at, announce_at, confirm_deadline, phase) VALUES ('r1','รอบ 1','2026-01-01T00:00:00Z','2026-02-01T00:00:00Z','2026-03-01T00:00:00Z','2026-04-01T00:00:00Z',?)`,
+  ).bind(phase).run();
+}
+
+function req(e: Env, cookie: string, method: string, path: string, body?: unknown) {
+  const headers: Record<string, string> = { cookie, origin: WEB, 'cf-connecting-ip': '1.1.1.1' };
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  return fetchApp(e, path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+}
+
+describe('applications', () => {
+  beforeEach(resetData);
+
+  it('GET /api/programs lists only active programs; /rounds/current returns the open round or null', async () => {
+    const { env: e } = captureEnv();
+    const p = (await (await fetchApp(e, '/api/programs')).json()) as Json[];
+    expect(p.map((x) => x.id)).toEqual(['prog-cs']);
+    const r = (await (await fetchApp(e, '/api/rounds/current')).json()) as Json;
+    expect(r.id).toBe('r1');
+    expect(r.phase).toBe('OPEN');
+    await env.DB.prepare('DELETE FROM rounds').run();
+    expect(await (await fetchApp(e, '/api/rounds/current')).json()).toBeNull();
+  });
+
+  it('create → 201 DRAFT, encrypted national id at rest, masked in response', async () => {
+    const { env: e, sent } = captureEnv();
+    const { cookie } = await loginAs(e, sent);
+    const res = await req(e, cookie, 'POST', '/api/applications', input());
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as Json;
+    expect(body.status).toBe('DRAFT');
+    expect(body.code).toMatch(/^APP[A-Z0-9]{8}$/);
+    expect(body.nationalIdMasked).toBe('1-xxxx-xxxxx-xx-8');
+    expect(body.fee).toBe(50000);
+    expect(JSON.stringify(body)).not.toContain(VALID_ID_A);
+    const row = await env.DB.prepare('SELECT national_id_enc, national_id_hash FROM applications WHERE id = ?').bind(body.id).first<Json>();
+    expect(row!.national_id_enc).not.toContain(VALID_ID_A);
+    expect(row!.national_id_enc).toBeTruthy();
+    expect(row!.national_id_hash).toMatch(/^[0-9a-f]{64}$/);
+    const mine = (await (await req(e, cookie, 'GET', '/api/applications/mine')).json()) as Json;
+    expect(mine.id).toBe(body.id);
+    expect(mine.documents).toEqual([]);
+  });
+
+  it('GET /mine → null when the applicant has no application; requires login', async () => {
+    const { env: e, sent } = captureEnv();
+    const { cookie } = await loginAs(e, sent);
+    expect(await (await req(e, cookie, 'GET', '/api/applications/mine')).json()).toBeNull();
+    expect((await fetchApp(e, '/api/applications/mine')).status).toBe(401);
+  });
+
+  it('invalid checksum → 400; inactive program → 400', async () => {
+    const { env: e, sent } = captureEnv();
+    const { cookie } = await loginAs(e, sent);
+    expect((await req(e, cookie, 'POST', '/api/applications', input({ nationalId: '1101700230705' }))).status).toBe(400);
+    expect((await req(e, cookie, 'POST', '/api/applications', input({ programId: 'prog-off' }))).status).toBe(400);
+  });
+
+  it('same national id, other applicant, same round → 409 DUPLICATE_NATIONAL_ID; same applicant twice → 409 ALREADY_APPLIED', async () => {
+    const { env: e, sent } = captureEnv();
+    const a = await loginAs(e, sent);
+    const b = await loginAs(e, sent);
+    expect((await req(e, a.cookie, 'POST', '/api/applications', input())).status).toBe(201);
+    const dup = await req(e, b.cookie, 'POST', '/api/applications', input());
+    expect(dup.status).toBe(409);
+    expect(((await dup.json()) as Json).error.code).toBe('DUPLICATE_NATIONAL_ID');
+    const again = await req(e, a.cookie, 'POST', '/api/applications', input({ nationalId: VALID_ID_B }));
+    expect(again.status).toBe(409);
+    expect(((await again.json()) as Json).error.code).toBe('ALREADY_APPLIED');
+  });
+
+  it('create when round is REVIEW or no round → 409 ROUND_CLOSED', async () => {
+    const { env: e, sent } = captureEnv();
+    const { cookie } = await loginAs(e, sent);
+    await setRound('REVIEW');
+    const res = await req(e, cookie, 'POST', '/api/applications', input());
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as Json).error.code).toBe('ROUND_CLOSED');
+    await env.DB.prepare('DELETE FROM rounds').run();
+    expect(((await (await req(e, cookie, 'POST', '/api/applications', input())).json()) as Json).error.code).toBe('ROUND_CLOSED');
+  });
+
+  it("another applicant's application → 404 on GET document / PATCH / submit", async () => {
+    const { env: e, sent } = captureEnv();
+    const a = await loginAs(e, sent);
+    const b = await loginAs(e, sent);
+    const id = ((await (await req(e, a.cookie, 'POST', '/api/applications', input())).json()) as Json).id;
+    expect((await req(e, b.cookie, 'PATCH', `/api/applications/${id}`, { firstName: 'x' })).status).toBe(404);
+    expect((await req(e, b.cookie, 'POST', `/api/applications/${id}/submit`)).status).toBe(404);
+    expect((await req(e, b.cookie, 'GET', `/api/applications/${id}/documents/PHOTO`)).status).toBe(404);
+  });
+
+  it('PATCH updates fields; changing national id re-runs duplicate check', async () => {
+    const { env: e, sent } = captureEnv();
+    const a = await loginAs(e, sent);
+    const b = await loginAs(e, sent);
+    const id = ((await (await req(e, a.cookie, 'POST', '/api/applications', input())).json()) as Json).id;
+    await req(e, b.cookie, 'POST', '/api/applications', input({ nationalId: VALID_ID_B }));
+    const ok = await req(e, a.cookie, 'PATCH', `/api/applications/${id}`, { firstName: 'สมหญิง' });
+    expect(ok.status).toBe(200);
+    expect(((await ok.json()) as Json).firstName).toBe('สมหญิง');
+    const dup = await req(e, a.cookie, 'PATCH', `/api/applications/${id}`, { nationalId: VALID_ID_B });
+    expect(dup.status).toBe(409);
+    expect(((await dup.json()) as Json).error.code).toBe('DUPLICATE_NATIONAL_ID');
+    const newId = mkId('110170023071');
+    const chg = await req(e, a.cookie, 'PATCH', `/api/applications/${id}`, { nationalId: newId });
+    expect(chg.status).toBe(200);
+    expect(((await chg.json()) as Json).nationalIdMasked).toBe(`1-xxxx-xxxxx-xx-${newId[12]}`);
+    expect((await req(e, a.cookie, 'PATCH', `/api/applications/${id}`, { phone: 'abc' })).status).toBe(400);
+  });
+
+  it('submit without documents → 400 MISSING_DOCUMENTS; with documents → PENDING_PAYMENT + audit SUBMIT; then edits → 409 NOT_EDITABLE', async () => {
+    const { env: e, sent } = captureEnv();
+    const a = await loginAs(e, sent);
+    const app = (await (await req(e, a.cookie, 'POST', '/api/applications', input())).json()) as Json;
+    const no = await req(e, a.cookie, 'POST', `/api/applications/${app.id}/submit`);
+    expect(no.status).toBe(400);
+    expect(((await no.json()) as Json).error.code).toBe('MISSING_DOCUMENTS');
+    await env.DB.prepare(
+      `INSERT INTO documents (id,application_id,kind,r2_key,mime,size,created_at) VALUES ('d1',?,'PHOTO','k1','image/png',10,'x'),('d2',?,'TRANSCRIPT','k2','application/pdf',10,'x')`,
+    ).bind(app.id, app.id).run();
+    const ok = await req(e, a.cookie, 'POST', `/api/applications/${app.id}/submit`);
+    expect(ok.status).toBe(200);
+    expect(((await ok.json()) as Json).status).toBe('PENDING_PAYMENT');
+    const audit = await env.DB.prepare(`SELECT actor, action, entity_id FROM audit_logs WHERE action = 'SUBMIT'`).first<Json>();
+    expect(audit!.entity_id).toBe(app.id);
+    expect(audit!.actor).toMatch(/^applicant:/);
+    const patch = await req(e, a.cookie, 'PATCH', `/api/applications/${app.id}`, { firstName: 'x' });
+    expect(patch.status).toBe(409);
+    expect(((await patch.json()) as Json).error.code).toBe('NOT_EDITABLE');
+    expect((await req(e, a.cookie, 'POST', `/api/applications/${app.id}/submit`)).status).toBe(409);
+  });
+
+  it('submit in REVIEW phase: DRAFT → 409 ROUND_CLOSED; RETURNED → RESUBMIT allowed; result hidden until ANNOUNCED', async () => {
+    const { env: e, sent } = captureEnv();
+    const a = await loginAs(e, sent);
+    const app = (await (await req(e, a.cookie, 'POST', '/api/applications', input())).json()) as Json;
+    await env.DB.prepare(
+      `INSERT INTO documents (id,application_id,kind,r2_key,mime,size,created_at) VALUES ('d1',?,'PHOTO','k1','image/png',10,'x'),('d2',?,'TRANSCRIPT','k2','application/pdf',10,'x')`,
+    ).bind(app.id, app.id).run();
+    await setRound('REVIEW');
+    const r = await req(e, a.cookie, 'POST', `/api/applications/${app.id}/submit`);
+    expect(r.status).toBe(409);
+    expect(((await r.json()) as Json).error.code).toBe('ROUND_CLOSED');
+    await env.DB.prepare(`UPDATE applications SET status='RETURNED', result='ADMIT' WHERE id=?`).bind(app.id).run();
+    await env.DB.prepare(`INSERT INTO reviews (id,application_id,reviewer_email,action,comment,created_at) VALUES ('rv1',?,'s@x.com','RETURN','รูปไม่ชัด','2026-01-02')`).bind(app.id).run();
+    const view = (await (await req(e, a.cookie, 'GET', '/api/applications/mine')).json()) as Json;
+    expect(view.returnComment).toBe('รูปไม่ชัด');
+    expect(view.result).toBeUndefined();
+    const re = await req(e, a.cookie, 'POST', `/api/applications/${app.id}/submit`);
+    expect(re.status).toBe(200);
+    expect(((await re.json()) as Json).status).toBe('UNDER_REVIEW');
+    await setRound('ANNOUNCED');
+    expect(((await (await req(e, a.cookie, 'GET', '/api/applications/mine')).json()) as Json).result).toBe('ADMIT');
+  });
+
+  it('origin check applies to mutating routes', async () => {
+    const { env: e, sent } = captureEnv();
+    const a = await loginAs(e, sent);
+    const res = await postJson(e, '/api/applications', input(), { cookie: a.cookie, origin: null });
+    expect(res.status).toBe(403);
+  });
+});

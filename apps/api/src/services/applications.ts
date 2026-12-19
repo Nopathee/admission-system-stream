@@ -1,0 +1,127 @@
+import { drizzle } from 'drizzle-orm/d1';
+import { and, desc, eq, ne } from 'drizzle-orm';
+import { transition, TransitionError, maskNationalId } from '@adm/shared';
+import type { Actor, ApplicationEvent, ApplicationStatus } from '@adm/shared';
+import type { Env } from '../env';
+import { applications, documents, payments, programs, reviews, rounds } from '../db/schema';
+import { ApiError } from '../lib/errors';
+import { writeAudit } from '../lib/audit';
+import { decryptPII, hmacHex } from '../lib/crypto';
+
+export type ApplicationRow = typeof applications.$inferSelect;
+export type RoundRow = typeof rounds.$inferSelect;
+
+/** The single round whose phase is not CLOSED (most recent by opens_at), or null. */
+export async function currentRound(env: Pick<Env, 'DB'>): Promise<RoundRow | null> {
+  const [r] = await drizzle(env.DB).select().from(rounds).where(ne(rounds.phase, 'CLOSED')).orderBy(desc(rounds.opensAt)).limit(1);
+  return r ?? null;
+}
+
+/** Loads the application only if it belongs to the applicant; else 404 NOT_FOUND (never 403). */
+export async function ownedApplication(env: Pick<Env, 'DB'>, id: string, applicantId: string): Promise<ApplicationRow> {
+  const [row] = await drizzle(env.DB)
+    .select()
+    .from(applications)
+    .where(and(eq(applications.id, id), eq(applications.applicantId, applicantId)))
+    .limit(1);
+  if (!row) throw new ApiError(404, 'NOT_FOUND');
+  return row;
+}
+
+/** transition() + optimistic persist (WHERE status = from) + audit. */
+export async function applyTransition(
+  env: Pick<Env, 'DB'>,
+  appId: string,
+  event: ApplicationEvent,
+  actor: Actor,
+  patch: Partial<ApplicationRow> = {},
+): Promise<ApplicationRow> {
+  const db = drizzle(env.DB);
+  const [row] = await db.select().from(applications).where(eq(applications.id, appId)).limit(1);
+  if (!row) throw new ApiError(404, 'NOT_FOUND');
+  let to: ApplicationStatus;
+  try {
+    to = transition(row.status as ApplicationStatus, event, actor);
+  } catch (e) {
+    if (e instanceof TransitionError) throw new ApiError(409, e.code);
+    throw e;
+  }
+  const safePatch = { ...patch };
+  delete safePatch.id;
+  delete safePatch.status;
+  const updated = await db
+    .update(applications)
+    .set({ ...safePatch, status: to, updatedAt: new Date().toISOString() })
+    .where(and(eq(applications.id, appId), eq(applications.status, row.status)))
+    .returning();
+  if (updated.length === 0) throw new ApiError(409, 'CONFLICT');
+  await writeAudit(env.DB, {
+    actor,
+    action: event,
+    entity: 'application',
+    entityId: appId,
+    before: { status: row.status },
+    after: { status: to },
+  });
+  return updated[0]!;
+}
+
+export function nationalIdHash(env: Pick<Env, 'HASH_PEPPER'>, nationalId: string): Promise<string> {
+  return hmacHex(env.HASH_PEPPER, nationalId);
+}
+
+/** 409 DUPLICATE_NATIONAL_ID if another application in the round has the same national-id hash. */
+export async function assertNationalIdFree(env: Pick<Env, 'DB'>, roundId: string, hash: string, exceptAppId?: string): Promise<void> {
+  const rows = await drizzle(env.DB)
+    .select({ id: applications.id })
+    .from(applications)
+    .where(and(eq(applications.roundId, roundId), eq(applications.nationalIdHash, hash)));
+  if (rows.some((r) => r.id !== exceptAppId)) throw new ApiError(409, 'DUPLICATE_NATIONAL_ID');
+}
+
+export async function applicationView(env: Pick<Env, 'DB' | 'PII_KEY'>, row: ApplicationRow) {
+  const db = drizzle(env.DB);
+  const [program] = await db.select().from(programs).where(eq(programs.id, row.programId)).limit(1);
+  const [round] = await db.select().from(rounds).where(eq(rounds.id, row.roundId)).limit(1);
+  const docs = await db
+    .select({ kind: documents.kind, mime: documents.mime, size: documents.size })
+    .from(documents)
+    .where(eq(documents.applicationId, row.id));
+  const [pay] = await db.select().from(payments).where(eq(payments.applicationId, row.id)).orderBy(desc(payments.createdAt)).limit(1);
+  let returnComment: string | undefined;
+  if (row.status === 'RETURNED') {
+    const [rv] = await db
+      .select({ comment: reviews.comment })
+      .from(reviews)
+      .where(and(eq(reviews.applicationId, row.id), eq(reviews.action, 'RETURN')))
+      .orderBy(desc(reviews.createdAt))
+      .limit(1);
+    returnComment = rv?.comment ?? undefined;
+  }
+  const announced = round?.phase === 'ANNOUNCED' || round?.phase === 'CLOSED';
+  return {
+    id: row.id,
+    code: row.code,
+    status: row.status,
+    program: program ? { id: program.id, faculty: program.faculty, name: program.name } : null,
+    fee: program?.feeSatang ?? 0,
+    firstName: row.firstName,
+    lastName: row.lastName,
+    nationalIdMasked: row.nationalIdEnc ? maskNationalId(await decryptPII(env, row.nationalIdEnc)) : null,
+    phone: row.phone,
+    documents: docs,
+    ...(announced && row.result ? { result: row.result } : {}),
+    ...(returnComment !== undefined ? { returnComment } : {}),
+    ...(pay
+      ? {
+          latestPayment: {
+            ref: pay.ref,
+            status: pay.status,
+            amountSatang: pay.amountSatang,
+            expiresAt: pay.expiresAt,
+            paidAt: pay.paidAt,
+          },
+        }
+      : {}),
+  };
+}
