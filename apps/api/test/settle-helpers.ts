@@ -39,7 +39,7 @@ export async function seedApp(status = 'PENDING_PAYMENT'): Promise<{ appId: stri
 
 export async function seedPayment(
   appId: string,
-  o: { status?: string; amount?: number; expiresAt?: string; createdAt?: string } = {},
+  o: { status?: string; amount?: number; expiresAt?: string; createdAt?: string; lastCheckedAt?: string } = {},
 ): Promise<{ id: string; ref: string; providerRef: string }> {
   const id = crypto.randomUUID();
   const ref = `P${id.replace(/-/g, '').slice(0, 11).toUpperCase()}`;
@@ -51,6 +51,7 @@ export async function seedPayment(
     o.expiresAt ?? new Date(Date.now() + 15 * 60_000).toISOString(),
     o.createdAt ?? new Date().toISOString(),
   ).run();
+  if (o.lastCheckedAt) await env.DB.prepare('UPDATE payments SET last_checked_at = ? WHERE id = ?').bind(o.lastCheckedAt, id).run();
   return { id, ref, providerRef };
 }
 

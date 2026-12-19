@@ -12,6 +12,12 @@ const RECONCILE_BATCH = 20;
 /** PAID payments whose receipt was not enqueued are re-sent once paid this long ago (inline send had its chance). */
 const RECEIPT_RETRY_MIN_AGE_MS = 2 * 60_000;
 const RECEIPT_RETRY_BATCH = 5;
+/** EXPIRED payments are re-checked at the gateway while expired less than this long (late payers). */
+const EXPIRED_RECHECK_WINDOW_MS = 60 * 60_000;
+/** …but at most once per this interval each. */
+const EXPIRED_RECHECK_INTERVAL_MS = 10 * 60_000;
+
+type Candidate = { id: string; ref: string; provider_ref: string };
 /**
  * Free plan: 50 subrequests per invocation, and we assume every binding call (D1 statement or batch,
  * queue send, service-binding fetch) counts. The payment jobs keep to 30 so later cron jobs in the same
@@ -45,9 +51,11 @@ export type ReconcileResult = {
 /**
  * Within a budget of binding calls (estimated worst case, counted as they are made):
  * 1. re-enqueues receipts for PAID payments whose receipt never went out (≤ 5, oldest first);
- * 2. asks the gateway about PENDING payments older than 2 minutes (oldest first, ≤ 20, fewer if the
- *    budget runs out — the rest wait for the next run) and settles finished charges through the
- *    webhook's settlePayment. Payments with an open AMOUNT_MISMATCH alert are skipped (staff must act).
+ * 2. asks the gateway about PENDING payments older than 2 minutes, then about EXPIRED payments that
+ *    expired within the last hour and were not checked in the last 10 minutes (oldest first; ≤ 20 in
+ *    all, fewer if the budget runs out — the rest wait for the next run), and settles finished charges
+ *    through the webhook's settlePayment (EXPIRED + bank FAILED → FAILED, so it drops out).
+ *    Payments with an open AMOUNT_MISMATCH alert are skipped (staff must act).
  * A gateway/settle error for one payment is logged and skipped, never thrown.
  */
 export async function reconcilePayments(
@@ -79,29 +87,77 @@ export async function reconcilePayments(
     }
   }
 
-  // 2. reconcile
-  const payCap = Math.min(RECONCILE_BATCH, Math.floor((left() - 1) / RECONCILE_CALLS_PER_PAYMENT));
-  if (payCap <= 0) {
+  // 2. reconcile: PENDING first, then recently-EXPIRED; ≤ 20 gateway calls in all, within budget.
+  const gw = getGateway(env);
+  const mismatchOpen = `NOT EXISTS (
+         SELECT 1 FROM alerts al WHERE al.kind = 'AMOUNT_MISMATCH' AND al.resolved_at IS NULL
+           AND al.message LIKE '%paymentRef=' || p.ref || ' %'
+       )`;
+
+  // 2a. PENDING older than 2 minutes (webhook probably lost).
+  const pendingCap = Math.min(RECONCILE_BATCH, Math.floor((left() - 1) / RECONCILE_CALLS_PER_PAYMENT));
+  if (pendingCap <= 0) {
     out.budgetExhausted = true;
     return out;
   }
   out.calls++;
-  const { results } = await env.DB.prepare(
-    `SELECT p.id, p.ref, p.provider_ref FROM payments p
-     WHERE p.status = 'PENDING' AND p.created_at <= ? AND p.provider_ref IS NOT NULL
-       AND NOT EXISTS (
-         SELECT 1 FROM alerts al WHERE al.kind = 'AMOUNT_MISMATCH' AND al.resolved_at IS NULL
-           AND al.message LIKE '%paymentRef=' || p.ref || ' %'
-       )
-     ORDER BY p.created_at ASC LIMIT ?`,
-  )
-    .bind(new Date(now.getTime() - RECONCILE_MIN_AGE_MS).toISOString(), payCap + 1)
-    .all<{ id: string; ref: string; provider_ref: string }>();
-  // One extra row fetched only to tell "budget cut this run short" from "nothing more to do".
-  if (results.length > payCap) out.budgetExhausted = payCap < RECONCILE_BATCH;
+  const pending = (
+    await env.DB.prepare(
+      `SELECT p.id, p.ref, p.provider_ref FROM payments p
+       WHERE p.status = 'PENDING' AND p.created_at <= ? AND p.provider_ref IS NOT NULL AND ${mismatchOpen}
+       ORDER BY p.created_at ASC LIMIT ?`,
+    )
+      .bind(new Date(now.getTime() - RECONCILE_MIN_AGE_MS).toISOString(), pendingCap + 1)
+      .all<Candidate>()
+  ).results;
+  // One extra row fetched only to tell "cut short" from "nothing more to do".
+  const pendingRows = pending.slice(0, pendingCap);
+  let more = pending.length > pendingCap;
 
-  const gw = getGateway(env);
-  for (const p of results.slice(0, payCap)) {
+  // 2b. EXPIRED within the last hour, not checked in the last 10 minutes (late payment, lost webhook).
+  // Reserve the worst case for the PENDING rows above, plus the select + stamp below.
+  let expiredRows: Candidate[] = [];
+  const expiredCap = more
+    ? 0
+    : Math.min(
+        RECONCILE_BATCH - pendingRows.length,
+        Math.floor((left() - pendingRows.length * RECONCILE_CALLS_PER_PAYMENT - 2) / RECONCILE_CALLS_PER_PAYMENT),
+      );
+  if (expiredCap > 0) {
+    out.calls++;
+    const expired = (
+      await env.DB.prepare(
+        `SELECT p.id, p.ref, p.provider_ref FROM payments p
+         WHERE p.status = 'EXPIRED' AND p.provider_ref IS NOT NULL
+           AND p.expires_at > ? AND p.expires_at <= ?
+           AND (p.last_checked_at IS NULL OR p.last_checked_at <= ?)
+           AND ${mismatchOpen}
+         ORDER BY p.expires_at ASC LIMIT ?`,
+      )
+        .bind(
+          new Date(now.getTime() - EXPIRED_RECHECK_WINDOW_MS).toISOString(),
+          now.toISOString(),
+          new Date(now.getTime() - EXPIRED_RECHECK_INTERVAL_MS).toISOString(),
+          expiredCap + 1,
+        )
+        .all<Candidate>()
+    ).results;
+    expiredRows = expired.slice(0, expiredCap);
+    more = expired.length > expiredCap;
+    if (expiredRows.length > 0) {
+      // Stamp before asking, so a bank error also waits 10 minutes rather than retrying every minute.
+      out.calls++;
+      await env.DB.prepare(
+        `UPDATE payments SET last_checked_at = ? WHERE id IN (${expiredRows.map(() => '?').join(',')})`,
+      )
+        .bind(now.toISOString(), ...expiredRows.map((r) => r.id))
+        .run();
+    }
+  }
+  // Report "budget cut this run short" only when the budget (not the 20 cap) was the limit.
+  out.budgetExhausted = more && pendingRows.length + expiredRows.length < RECONCILE_BATCH;
+
+  for (const p of [...pendingRows, ...expiredRows]) {
     out.checked++;
     try {
       out.calls++;

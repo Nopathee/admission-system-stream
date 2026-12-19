@@ -107,10 +107,11 @@ async function settleOnce(env: SettleEnv, ev: SettleInput): Promise<SettleOutcom
   }
 
   if (ev.type === 'charge.failed') {
-    if (pay.status !== 'PENDING') return 'IGNORED';
+    // EXPIRED too: reconcile of a lapsed QR learns the bank's final answer, so it drops out of re-checks.
+    if (pay.status !== 'PENDING' && pay.status !== 'EXPIRED') return 'IGNORED';
     const r = await db
-      .prepare(`UPDATE payments SET status = 'FAILED' WHERE id = ? AND status = 'PENDING'`)
-      .bind(pay.id)
+      .prepare(`UPDATE payments SET status = 'FAILED' WHERE id = ? AND status = ?`)
+      .bind(pay.id, pay.status)
       .run();
     if (r.meta.changes === 0) return 'RACE';
     metric(env, 'payment_failed', { label: source });

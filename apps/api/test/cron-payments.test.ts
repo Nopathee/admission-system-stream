@@ -100,12 +100,13 @@ describe('payment cron', () => {
   it('runScheduled runs expire then reconcile; jobs are a list; scheduled() wires it via waitUntil', async () => {
     expect(jobs.map((j) => j.name)).toEqual(['expirePayments', 'reconcilePayments']);
     const { appId } = await seedApp();
-    // past due AND old: expire runs first, so reconcile must not see it
+    // past due AND old: expire runs first, then reconcile sees it as recently EXPIRED (stamped) and checks it
     const p = await seedPayment(appId, { createdAt: ago(20 * 60_000), expiresAt: ago(1000) });
-    const bank = bankWith({ [p.providerRef]: { status: 'SUCCEEDED', amountSatang: 123456 } });
+    const bank = bankWith({ [p.providerRef]: { status: 'PENDING', amountSatang: 123456 } });
     await runScheduled(createScheduledController({ scheduledTime: Date.now(), cron: '* * * * *' }), { ...(env as unknown as Env), MOCK_BANK: bank.fetcher });
     expect(await status(p.id)).toBe('EXPIRED');
-    expect(bank.calls).toHaveLength(0);
+    expect(bank.calls).toEqual([p.providerRef]);
+    expect((await q<{ last_checked_at: string | null }>('SELECT last_checked_at FROM payments WHERE id = ?', p.id))!.last_checked_at).toBeTruthy();
 
     const { appId: a2 } = await seedApp();
     const due = await seedPayment(a2, { expiresAt: ago(1000) });
@@ -214,5 +215,121 @@ describe('payment cron', () => {
     // once staff resolve the alert it is looked at again
     await env.DB.prepare("UPDATE alerts SET resolved_at = ? WHERE kind = 'AMOUNT_MISMATCH'").bind(new Date().toISOString()).run();
     expect((await reconcilePayments(e, new Date())).checked).toBe(1);
+  });
+
+  describe('recently EXPIRED payments (late payer, lost webhook)', () => {
+    const checkedAt = async (id: string) =>
+      (await q<{ last_checked_at: string | null }>('SELECT last_checked_at FROM payments WHERE id = ?', id))!.last_checked_at;
+
+    it('expired 30 min ago + bank SUCCEEDED → PAID, application UNDER_REVIEW, receipt sent', async () => {
+      const { env: base, sent } = captureEnv();
+      const { appId, code } = await seedApp();
+      const p = await seedPayment(appId, { status: 'EXPIRED', createdAt: ago(45 * 60_000), expiresAt: ago(30 * 60_000) });
+      const bank = bankWith({ [p.providerRef]: { status: 'SUCCEEDED', amountSatang: 123456 } });
+      const r = await reconcilePayments({ ...base, MOCK_BANK: bank.fetcher }, new Date());
+      expect(r).toMatchObject({ checked: 1, settled: 1 });
+      expect(await status(p.id)).toBe('PAID');
+      expect((await q<{ status: string }>('SELECT status FROM applications WHERE id = ?', appId))!.status).toBe('UNDER_REVIEW');
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.subject).toBe(`ใบเสร็จค่าสมัคร ${code}`);
+    });
+
+    it('expired 30 min ago but the application was already paid → DUPLICATE + alert', async () => {
+      const { appId } = await seedApp('UNDER_REVIEW');
+      const p = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(30 * 60_000) });
+      const bank = bankWith({ [p.providerRef]: { status: 'SUCCEEDED', amountSatang: 123456 } });
+      await reconcilePayments({ ...(env as unknown as Env), MOCK_BANK: bank.fetcher }, new Date());
+      expect(await status(p.id)).toBe('DUPLICATE');
+      expect(await all("SELECT * FROM alerts WHERE kind = 'DUPLICATE_PAYMENT'")).toHaveLength(1);
+    });
+
+    it('expired 2 h ago → not checked', async () => {
+      const { appId } = await seedApp();
+      const p = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(2 * 60 * 60_000) });
+      const bank = bankWith({ [p.providerRef]: { status: 'SUCCEEDED', amountSatang: 123456 } });
+      const r = await reconcilePayments({ ...(env as unknown as Env), MOCK_BANK: bank.fetcher }, new Date());
+      expect(r.checked).toBe(0);
+      expect(bank.calls).toHaveLength(0);
+      expect(await status(p.id)).toBe('EXPIRED');
+    });
+
+    it('checked 5 min ago → skipped; checked 11 min ago → checked again', async () => {
+      const { appId: a1 } = await seedApp();
+      const { appId: a2 } = await seedApp();
+      const recent = await seedPayment(a1, { status: 'EXPIRED', expiresAt: ago(20 * 60_000), lastCheckedAt: ago(5 * 60_000) });
+      const stale = await seedPayment(a2, { status: 'EXPIRED', expiresAt: ago(20 * 60_000), lastCheckedAt: ago(11 * 60_000) });
+      const bank = bankWith({
+        [recent.providerRef]: { status: 'PENDING', amountSatang: 123456 },
+        [stale.providerRef]: { status: 'PENDING', amountSatang: 123456 },
+      });
+      await reconcilePayments({ ...(env as unknown as Env), MOCK_BANK: bank.fetcher }, new Date());
+      expect(bank.calls).toEqual([stale.providerRef]);
+    });
+
+    it('bank PENDING → stays EXPIRED, stamped, not re-asked within 10 minutes', async () => {
+      const { appId } = await seedApp();
+      const p = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(10 * 60_000) });
+      const bank = bankWith({ [p.providerRef]: { status: 'PENDING', amountSatang: 123456 } });
+      const e = { ...(env as unknown as Env), MOCK_BANK: bank.fetcher };
+      await reconcilePayments(e, new Date());
+      expect(await status(p.id)).toBe('EXPIRED');
+      expect(await checkedAt(p.id)).toBeTruthy();
+      await reconcilePayments(e, new Date(Date.now() + 60_000));
+      expect(bank.calls).toHaveLength(1);
+      await reconcilePayments(e, new Date(Date.now() + 11 * 60_000));
+      expect(bank.calls).toHaveLength(2);
+    });
+
+    it('bank FAILED → payment FAILED, so it drops out', async () => {
+      const { appId } = await seedApp();
+      const p = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(10 * 60_000) });
+      const bank = bankWith({ [p.providerRef]: { status: 'FAILED', amountSatang: 123456 } });
+      const e = { ...(env as unknown as Env), MOCK_BANK: bank.fetcher };
+      const r = await reconcilePayments(e, new Date());
+      expect(r.settled).toBe(1);
+      expect(await status(p.id)).toBe('FAILED');
+      await reconcilePayments(e, new Date(Date.now() + 11 * 60_000));
+      expect(bank.calls).toHaveLength(1);
+    });
+
+    it('shares the budget with PENDING: PENDING first, then EXPIRED oldest first, never over budget', async () => {
+      const charges: Record<string, Charge> = {};
+      const pend: string[] = [];
+      const exp: string[] = [];
+      for (let i = 0; i < 6; i++) {
+        const { appId } = await seedApp();
+        const p = await seedPayment(appId, { createdAt: ago((10 - i) * 60_000) });
+        charges[p.providerRef] = { status: 'SUCCEEDED', amountSatang: 123456 };
+        pend.push(p.id);
+      }
+      for (let i = 0; i < 6; i++) {
+        const { appId } = await seedApp();
+        const p = await seedPayment(appId, { status: 'EXPIRED', createdAt: ago(70 * 60_000), expiresAt: ago((50 - i) * 60_000) });
+        charges[p.providerRef] = { status: 'SUCCEEDED', amountSatang: 123456 };
+        exp.push(p.id);
+      }
+      const { env: base } = captureEnv();
+      const e = { ...base, MOCK_BANK: bankWith(charges).fetcher };
+
+      const r1 = await reconcilePayments(e, new Date());
+      expect(r1.calls).toBeLessThanOrEqual(PAYMENT_CRON_CALL_BUDGET - 1);
+      expect(r1.budgetExhausted).toBe(true);
+      for (const id of exp) expect(await status(id)).toBe('EXPIRED'); // PENDING go first
+      const r2 = await reconcilePayments(e, new Date());
+      expect(r2.calls).toBeLessThanOrEqual(PAYMENT_CRON_CALL_BUDGET - 1);
+      for (const id of pend) expect(await status(id)).toBe('PAID');
+      const paidExpired = [];
+      for (const id of exp) paidExpired.push((await status(id)) === 'PAID');
+      expect(paidExpired.filter(Boolean).length).toBeGreaterThan(0);
+      // oldest expired first: the PAID ones are a prefix
+      const firstUnpaid = paidExpired.indexOf(false);
+      if (firstUnpaid >= 0) expect(paidExpired.slice(firstUnpaid).every((x) => !x)).toBe(true);
+      // keeps going on later runs until all are settled
+      for (let i = 0; i < 4; i++) {
+        const r = await reconcilePayments(e, new Date());
+        expect(r.calls).toBeLessThanOrEqual(PAYMENT_CRON_CALL_BUDGET - 1);
+      }
+      for (const id of exp) expect(await status(id)).toBe('PAID');
+    });
   });
 });

@@ -36,6 +36,13 @@
       "when": 1797706242028,
       "tag": "0004_payments_receipt_sent_at",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797706409579,
+      "tag": "0005_payments_last_checked_at",
+      "breakpoints": true
     }
   ]
 }
