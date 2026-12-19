@@ -15,6 +15,13 @@
       "when": 1797704326046,
       "tag": "0001_auth_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1797705536072,
+      "tag": "0002_payments_one_pending",
+      "breakpoints": true
     }
   ]
 }

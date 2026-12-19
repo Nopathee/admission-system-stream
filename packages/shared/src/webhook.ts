@@ -1,11 +1,15 @@
-export type WebhookEvent = {
-  eventId: string;
-  type: 'charge.succeeded' | 'charge.failed';
-  providerRef: string;
-  paymentRef: string;
-  amountSatang: number;
-  occurredAt: string;
-};
+import { z } from 'zod';
+
+export const webhookEventSchema = z.object({
+  eventId: z.string().min(1).max(100),
+  type: z.enum(['charge.succeeded', 'charge.failed']),
+  providerRef: z.string().min(1).max(100),
+  paymentRef: z.string().min(1).max(100),
+  amountSatang: z.number().int().nonnegative(),
+  occurredAt: z.string().min(1).max(64),
+});
+
+export type WebhookEvent = z.infer<typeof webhookEventSchema>;
 
 const MAX_SKEW_SEC = 300;
 const enc = new TextEncoder();

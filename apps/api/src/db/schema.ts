@@ -1,4 +1,5 @@
-import { sqliteTable, text, integer, unique, index } from 'drizzle-orm/sqlite-core';
+import { sql } from 'drizzle-orm';
+import { sqliteTable, text, integer, unique, index, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
 export const programs = sqliteTable('programs', {
   id: text('id').primaryKey(),
@@ -63,7 +64,9 @@ export const documents = sqliteTable(
   (t) => [unique('documents_app_kind_unq').on(t.applicationId, t.kind)],
 );
 
-export const payments = sqliteTable('payments', {
+export const payments = sqliteTable(
+  'payments',
+  {
   id: text('id').primaryKey(),
   ref: text('ref').notNull().unique(),
   applicationId: text('application_id').notNull(),
@@ -74,7 +77,10 @@ export const payments = sqliteTable('payments', {
   expiresAt: text('expires_at').notNull(),
   paidAt: text('paid_at'),
   createdAt: text('created_at').notNull(),
-});
+},
+  // At most one PENDING payment per application: guards double-click / concurrent creates.
+  (t) => [uniqueIndex('payments_one_pending_per_app').on(t.applicationId).where(sql`${t.status} = 'PENDING'`)],
+);
 
 export const webhookEvents = sqliteTable('webhook_events', {
   eventId: text('event_id').primaryKey(),

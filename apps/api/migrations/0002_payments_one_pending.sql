@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX `payments_one_pending_per_app` ON `payments` (`application_id`) WHERE "payments"."status" = 'PENDING';

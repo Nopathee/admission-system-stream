@@ -8,6 +8,7 @@ import { auth } from './routes/auth';
 import { publicRoutes } from './routes/public';
 import { applicationRoutes } from './routes/applications';
 import { documentRoutes } from './routes/documents';
+import { paymentRoutes } from './routes/payments';
 import { originCheck } from './middleware/origin-check';
 import { handleDeadLetterBatch, handleNotifyBatch } from './lib/notify';
 
@@ -24,6 +25,7 @@ app.route('/api', auth);
 app.route('/api', publicRoutes);
 app.route('/api', applicationRoutes);
 app.route('/api', documentRoutes);
+app.route('/api', paymentRoutes);
 
 export default {
   fetch: app.fetch,
