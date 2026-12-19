@@ -124,6 +124,31 @@ describe('payment creation', () => {
     expect(await count(id)).toBe(2);
   });
 
+  it('reuses a PENDING payment only while more than 30 s remain (31 s → reuse, 29 s → new)', async () => {
+    const { env: base, sent } = captureEnv();
+    const bank = makeBank();
+    const e = withBank(base, bank);
+    const { cookie, email } = await loginAs(e, sent);
+    const id = await seedApp(email);
+    const a = (await (await post(e, cookie, id)).json()) as Json;
+    const setLeft = (ms: number) =>
+      env.DB.prepare('UPDATE payments SET expires_at = ? WHERE id = ?').bind(new Date(Date.now() + ms).toISOString(), a.paymentId).run();
+
+    await setLeft(31_000);
+    const reuse = await post(e, cookie, id);
+    expect(reuse.status).toBe(200);
+    expect(((await reuse.json()) as Json).paymentId).toBe(a.paymentId);
+    expect(bank.calls).toHaveLength(1);
+
+    await setLeft(29_000);
+    const fresh = await post(e, cookie, id);
+    expect(fresh.status).toBe(201);
+    expect(((await fresh.json()) as Json).paymentId).not.toBe(a.paymentId);
+    expect(bank.calls).toHaveLength(2);
+    expect((await env.DB.prepare('SELECT status FROM payments WHERE id = ?').bind(a.paymentId).first<Json>())!.status).toBe('EXPIRED');
+    expect(await count(id, 'PENDING')).toBe(1);
+  });
+
   it('DRAFT application → 409; round in REVIEW → 409 ROUND_CLOSED; other applicant → 404', async () => {
     const { env: base, sent } = captureEnv();
     const e = withBank(base, makeBank());

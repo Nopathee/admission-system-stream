@@ -17,6 +17,9 @@ paymentRoutes.use('/applications/:id/payments/*', applicantAuth);
 
 type PaymentRow = typeof payments.$inferSelect;
 
+/** An existing PENDING QR is reused only if more than this remains before it expires. */
+const REUSE_MIN_REMAINING_MS = 30_000;
+
 function createdView(p: PaymentRow) {
   return { paymentId: p.id, qrPayload: p.qrPayload, amountSatang: p.amountSatang, expiresAt: p.expiresAt, status: p.status };
 }
@@ -36,8 +39,9 @@ paymentRoutes.post('/applications/:id/payments', async (c) => {
     .where(and(eq(payments.applicationId, row.id), eq(payments.status, 'PENDING')))
     .limit(1);
   if (pending) {
-    if (pending.expiresAt > nowIso) return c.json(createdView(pending));
-    // Lapsed but not yet swept by cron: expire it so the one-PENDING-per-application index frees up.
+    // Reuse only if the applicant still has a usable window (> 30 s) to scan and pay.
+    if (Date.parse(pending.expiresAt) - Date.now() > REUSE_MIN_REMAINING_MS) return c.json(createdView(pending));
+    // Lapsed or about to: expire it so the one-PENDING-per-application index frees up.
     await db.update(payments).set({ status: 'EXPIRED' }).where(and(eq(payments.id, pending.id), eq(payments.status, 'PENDING')));
   }
 
@@ -67,6 +71,7 @@ paymentRoutes.post('/applications/:id/payments', async (c) => {
     qrPayload: charge.qrPayload,
     expiresAt,
     paidAt: null,
+    receiptSentAt: null,
     createdAt: nowIso,
   };
   try {

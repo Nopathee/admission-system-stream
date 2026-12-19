@@ -2,8 +2,10 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { env, createExecutionContext, createScheduledController, waitOnExecutionContext } from 'cloudflare:test';
 import './helpers';
 import worker from '../src/index';
-import { expirePayments, reconcilePayments, runScheduled, jobs } from '../src/cron/index';
+import { expirePayments, reconcilePayments, runScheduled, jobs, PAYMENT_CRON_CALL_BUDGET } from '../src/cron/index';
 import { captureEnv } from './auth-helpers';
+import { event, sendHook } from './settle-helpers';
+import type { EmailMessage } from '../src/env';
 import { all, q, resetPaymentData, seedApp, seedPayment } from './settle-helpers';
 import type { Env } from '../src/env';
 
@@ -89,7 +91,7 @@ describe('payment cron', () => {
     }
     const { env: base } = captureEnv();
     const bank = bankWith(charges);
-    const r = await reconcilePayments({ ...base, MOCK_BANK: bank.fetcher }, new Date());
+    const r = await reconcilePayments({ ...base, MOCK_BANK: bank.fetcher }, new Date(), { budget: 1000 });
     expect(bank.calls).toEqual(seeded.slice(0, 20).map((s) => s.providerRef));
     expect(r).toMatchObject({ checked: 20, settled: 19, errors: 1 });
     expect((await q<{ n: number }>("SELECT COUNT(*) n FROM payments WHERE status = 'PENDING'"))!.n).toBe(3);
@@ -135,5 +137,82 @@ describe('payment cron', () => {
     } as Env;
     await expect(runScheduled(createScheduledController({ scheduledTime: Date.now(), cron: '* * * * *' }), brokenFirst)).resolves.toBeUndefined();
     expect(await status(p.id)).toBe('PAID');
+  });
+
+  it('stops at the call budget (≤ 30 incl. expire) and leaves the rest PENDING for the next run', async () => {
+    const charges: Record<string, Charge> = {};
+    const ids: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const { appId } = await seedApp();
+      const p = await seedPayment(appId, { createdAt: ago((30 - i) * 60_000) });
+      charges[p.providerRef] = { status: 'SUCCEEDED', amountSatang: 123456 };
+      ids.push(p.id);
+    }
+    const { env: base } = captureEnv();
+    const bank = bankWith(charges);
+    const e = { ...base, MOCK_BANK: bank.fetcher };
+    const r1 = await reconcilePayments(e, new Date());
+    expect(r1.budgetExhausted).toBe(true);
+    expect(r1.calls).toBeLessThanOrEqual(PAYMENT_CRON_CALL_BUDGET - 1);
+    expect(r1.settled).toBeGreaterThan(0);
+    expect(r1.settled).toBeLessThan(10);
+    const pendingAfter1 = (await q<{ n: number }>("SELECT COUNT(*) n FROM payments WHERE status = 'PENDING'"))!.n;
+    expect(pendingAfter1).toBe(10 - r1.settled);
+    // oldest first
+    for (const id of ids.slice(0, r1.settled)) expect(await status(id)).toBe('PAID');
+    const r2 = await reconcilePayments(e, new Date());
+    expect(r2.settled).toBe(r1.settled);
+    expect((await q<{ n: number }>("SELECT COUNT(*) n FROM payments WHERE status = 'PENDING'"))!.n).toBe(pendingAfter1 - r2.settled);
+  });
+
+  it('a receipt whose enqueue failed is re-sent by the cron later, exactly once', async () => {
+    const { appId, code, email } = await seedApp();
+    const p = await seedPayment(appId);
+    const brokenQueue = { async send() { throw new Error('queue down'); } } as unknown as Queue<EmailMessage>;
+    const res = await sendHook({ ...(env as unknown as Env), NOTIFY_QUEUE: brokenQueue }, event(p));
+    expect(((await res.json()) as { outcome: string }).outcome).toBe('PAID');
+    expect((await q<{ receipt_sent_at: string | null }>('SELECT receipt_sent_at FROM payments WHERE id = ?', p.id))!.receipt_sent_at).toBeNull();
+
+    const { env: base, sent } = captureEnv();
+    // too fresh: the inline send may still be in flight
+    await reconcilePayments(base, new Date());
+    expect(sent).toHaveLength(0);
+    const later = new Date(Date.now() + 3 * 60_000);
+    const r = await reconcilePayments(base, later);
+    expect(r.receipts).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.to).toBe(email);
+    expect(sent[0]!.subject).toBe(`ใบเสร็จค่าสมัคร ${code}`);
+    expect((await q<{ receipt_sent_at: string | null }>('SELECT receipt_sent_at FROM payments WHERE id = ?', p.id))!.receipt_sent_at).toBeTruthy();
+    await reconcilePayments(base, later);
+    expect(sent).toHaveLength(1);
+  });
+
+  it('an inline receipt stamps receipt_sent_at so the cron never re-sends it', async () => {
+    const { env: base, sent } = captureEnv();
+    const { appId } = await seedApp();
+    const p = await seedPayment(appId);
+    await sendHook(base, event(p));
+    expect(sent).toHaveLength(1);
+    expect((await q<{ receipt_sent_at: string | null }>('SELECT receipt_sent_at FROM payments WHERE id = ?', p.id))!.receipt_sent_at).toBeTruthy();
+    await reconcilePayments(base, new Date(Date.now() + 3 * 60_000));
+    expect(sent).toHaveLength(1);
+  });
+
+  it('AMOUNT_MISMATCH is not counted as settled, and the payment is not re-fetched while its alert is open', async () => {
+    const { appId } = await seedApp();
+    const p = await seedPayment(appId, { createdAt: ago(5 * 60_000) });
+    const bank = bankWith({ [p.providerRef]: { status: 'SUCCEEDED', amountSatang: 100 } });
+    const e = { ...(env as unknown as Env), MOCK_BANK: bank.fetcher };
+    const r1 = await reconcilePayments(e, new Date());
+    expect(r1).toMatchObject({ checked: 1, settled: 0 });
+    expect(await status(p.id)).toBe('PENDING');
+    expect(await all("SELECT * FROM alerts WHERE kind = 'AMOUNT_MISMATCH'")).toHaveLength(1);
+    const r2 = await reconcilePayments(e, new Date());
+    expect(r2.checked).toBe(0);
+    expect(bank.calls).toHaveLength(1);
+    // once staff resolve the alert it is looked at again
+    await env.DB.prepare("UPDATE alerts SET resolved_at = ? WHERE kind = 'AMOUNT_MISMATCH'").bind(new Date().toISOString()).run();
+    expect((await reconcilePayments(e, new Date())).checked).toBe(1);
   });
 });

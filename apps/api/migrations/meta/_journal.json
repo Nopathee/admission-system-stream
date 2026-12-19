@@ -29,6 +29,13 @@
       "when": 1797705970618,
       "tag": "0003_payments_status_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797706242028,
+      "tag": "0004_payments_receipt_sent_at",
+      "breakpoints": true
     }
   ]
 }

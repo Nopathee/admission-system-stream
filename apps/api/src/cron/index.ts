@@ -1,13 +1,27 @@
 import type { Env } from '../env';
 import { metric } from '../lib/metrics';
 import { getGateway } from '../payments/gateway';
-import { settlePayment } from '../services/settle';
+import { RECEIPT_CALLS, SETTLE_MAX_CALLS, sendReceipt, settlePayment } from '../services/settle';
 
 export type CronJob = { name: string; run: (env: Env, now: Date) => Promise<unknown> };
 
 /** PENDING payments are reconciled once they are this old (webhook probably lost). */
 const RECONCILE_MIN_AGE_MS = 2 * 60_000;
+/** Upper bound on payments checked per run, whatever the budget. */
 const RECONCILE_BATCH = 20;
+/** PAID payments whose receipt was not enqueued are re-sent once paid this long ago (inline send had its chance). */
+const RECEIPT_RETRY_MIN_AGE_MS = 2 * 60_000;
+const RECEIPT_RETRY_BATCH = 5;
+/**
+ * Free plan: 50 subrequests per invocation, and we assume every binding call (D1 statement or batch,
+ * queue send, service-binding fetch) counts. The payment jobs keep to 30 so later cron jobs in the same
+ * invocation (round advance, alerts) have headroom.
+ */
+export const PAYMENT_CRON_CALL_BUDGET = 30;
+/** expirePayments makes exactly one call; reconcile gets the rest. */
+const RECONCILE_CALL_BUDGET = PAYMENT_CRON_CALL_BUDGET - 1;
+/** Worst case per reconciled payment: gateway fetch + one settle attempt. */
+const RECONCILE_CALLS_PER_PAYMENT = 1 + SETTLE_MAX_CALLS;
 
 /** Marks past-due PENDING payments EXPIRED; returns how many. */
 export async function expirePayments(env: Env, now: Date): Promise<number> {
@@ -19,48 +33,101 @@ export async function expirePayments(env: Env, now: Date): Promise<number> {
   return n;
 }
 
+export type ReconcileResult = {
+  receipts: number;
+  checked: number;
+  settled: number;
+  errors: number;
+  calls: number;
+  budgetExhausted: boolean;
+};
+
 /**
- * Asks the gateway about PENDING payments older than 2 minutes (oldest first, ≤ 20 per run — keeps
- * well under the 50-subrequest limit) and settles finished charges through the webhook's settlePayment.
- * A gateway error for one payment is logged and skipped, never thrown.
+ * Within a budget of binding calls (estimated worst case, counted as they are made):
+ * 1. re-enqueues receipts for PAID payments whose receipt never went out (≤ 5, oldest first);
+ * 2. asks the gateway about PENDING payments older than 2 minutes (oldest first, ≤ 20, fewer if the
+ *    budget runs out — the rest wait for the next run) and settles finished charges through the
+ *    webhook's settlePayment. Payments with an open AMOUNT_MISMATCH alert are skipped (staff must act).
+ * A gateway/settle error for one payment is logged and skipped, never thrown.
  */
-export async function reconcilePayments(env: Env, now: Date): Promise<{ checked: number; settled: number; errors: number }> {
-  const cutoff = new Date(now.getTime() - RECONCILE_MIN_AGE_MS).toISOString();
+export async function reconcilePayments(
+  env: Env,
+  now: Date,
+  opts: { budget?: number } = {},
+): Promise<ReconcileResult> {
+  const budget = opts.budget ?? RECONCILE_CALL_BUDGET;
+  const out: ReconcileResult = { receipts: 0, checked: 0, settled: 0, errors: 0, calls: 0, budgetExhausted: false };
+  const left = () => budget - out.calls;
+
+  // 1. receipts
+  const receiptCap = Math.min(RECEIPT_RETRY_BATCH, Math.floor((left() - 1) / RECEIPT_CALLS));
+  if (receiptCap > 0) {
+    out.calls++;
+    const { results } = await env.DB.prepare(
+      `SELECT p.id, p.ref, p.amount_satang, a.code, ap.email
+       FROM payments p JOIN applications a ON a.id = p.application_id JOIN applicants ap ON ap.id = a.applicant_id
+       WHERE p.status = 'PAID' AND p.receipt_sent_at IS NULL AND p.paid_at <= ?
+       ORDER BY p.paid_at ASC LIMIT ?`,
+    )
+      .bind(new Date(now.getTime() - RECEIPT_RETRY_MIN_AGE_MS).toISOString(), receiptCap)
+      .all<{ id: string; ref: string; amount_satang: number; code: string; email: string }>();
+    for (const r of results) {
+      out.calls += RECEIPT_CALLS;
+      if (await sendReceipt(env, { paymentId: r.id, ref: r.ref, amountSatang: r.amount_satang, code: r.code, email: r.email })) {
+        out.receipts++;
+      }
+    }
+  }
+
+  // 2. reconcile
+  const payCap = Math.min(RECONCILE_BATCH, Math.floor((left() - 1) / RECONCILE_CALLS_PER_PAYMENT));
+  if (payCap <= 0) {
+    out.budgetExhausted = true;
+    return out;
+  }
+  out.calls++;
   const { results } = await env.DB.prepare(
-    `SELECT id, ref, provider_ref FROM payments
-     WHERE status = 'PENDING' AND created_at <= ? AND provider_ref IS NOT NULL
-     ORDER BY created_at ASC LIMIT ?`,
+    `SELECT p.id, p.ref, p.provider_ref FROM payments p
+     WHERE p.status = 'PENDING' AND p.created_at <= ? AND p.provider_ref IS NOT NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM alerts al WHERE al.kind = 'AMOUNT_MISMATCH' AND al.resolved_at IS NULL
+           AND al.message LIKE '%paymentRef=' || p.ref || ' %'
+       )
+     ORDER BY p.created_at ASC LIMIT ?`,
   )
-    .bind(cutoff, RECONCILE_BATCH)
+    .bind(new Date(now.getTime() - RECONCILE_MIN_AGE_MS).toISOString(), payCap + 1)
     .all<{ id: string; ref: string; provider_ref: string }>();
+  // One extra row fetched only to tell "budget cut this run short" from "nothing more to do".
+  if (results.length > payCap) out.budgetExhausted = payCap < RECONCILE_BATCH;
 
   const gw = getGateway(env);
-  let settled = 0;
-  let errors = 0;
-  for (const p of results) {
+  for (const p of results.slice(0, payCap)) {
+    out.checked++;
     try {
+      out.calls++;
       const charge = await gw.getCharge(p.provider_ref);
       if (charge.status === 'PENDING') continue;
-      await settlePayment(env, {
+      out.calls += SETTLE_MAX_CALLS;
+      const outcome = await settlePayment(env, {
         source: 'reconcile',
         type: charge.status === 'SUCCEEDED' ? 'charge.succeeded' : 'charge.failed',
         paymentRef: p.ref,
         providerRef: p.provider_ref,
         amountSatang: charge.amountSatang,
       });
-      settled++;
+      if (outcome === 'PAID' || outcome === 'FAILED' || outcome === 'DUPLICATE') out.settled++;
     } catch (err) {
-      errors++;
+      out.errors++;
       console.error(JSON.stringify({ level: 'error', msg: 'reconcile_failed', paymentId: p.id, errorName: (err as Error).name }));
     }
   }
-  return { checked: results.length, settled, errors };
+  return out;
 }
 
 /** Run in order every minute. Later tasks append (autoAdvanceRounds, checkAlerts). */
 export const jobs: CronJob[] = [
   { name: 'expirePayments', run: expirePayments },
-  { name: 'reconcilePayments', run: reconcilePayments },
+  { name: 'reconcilePayments', run: (env, now) => reconcilePayments(env, now) },
 ];
 
 export async function runScheduled(controller: ScheduledController, env: Env): Promise<void> {

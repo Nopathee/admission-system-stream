@@ -210,6 +210,32 @@ describe('POST /api/webhooks/mock-bank', () => {
   });
 });
 
+describe('unresolvable settle race', () => {
+  beforeEach(resetPaymentData);
+
+  it('→ 500 and no event recorded, so the bank retries (and the retry settles)', async () => {
+    const { env: base, sent } = captureEnv();
+    const { appId } = await seedApp();
+    const p = await seedPayment(appId);
+    // Every batch "loses the race": pretend no row changed, without executing anything.
+    const racingDb = new Proxy(env.DB, {
+      get(t, k) {
+        if (k === 'batch') return async (stmts: unknown[]) => stmts.map(() => ({ success: true, results: [], meta: { changes: 0 } }));
+        const v = Reflect.get(t, k);
+        return typeof v === 'function' ? v.bind(t) : v;
+      },
+    });
+    const ev = event(p);
+    const res = await sendHook({ ...base, DB: racingDb } as Env, ev);
+    expect(res.status).toBe(500);
+    expect(await all('SELECT * FROM webhook_events')).toHaveLength(0);
+    expect(await appStatus(appId)).toBe('PENDING_PAYMENT');
+    const retry = await sendHook(base, ev);
+    expect(((await retry.json()) as Json).outcome).toBe('PAID');
+    expect(sent).toHaveLength(1);
+  });
+});
+
 describe('settle batch guard (D1/SQLite semantics relied on)', () => {
   beforeEach(resetPaymentData);
 

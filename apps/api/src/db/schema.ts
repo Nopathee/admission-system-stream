@@ -76,6 +76,8 @@ export const payments = sqliteTable(
   qrPayload: text('qr_payload'),
   expiresAt: text('expires_at').notNull(),
   paidAt: text('paid_at'),
+  /** Set once the receipt email was enqueued; NULL on a PAID payment → cron re-sends. */
+  receiptSentAt: text('receipt_sent_at'),
   createdAt: text('created_at').notNull(),
 },
   // At most one PENDING payment per application: guards double-click / concurrent creates.

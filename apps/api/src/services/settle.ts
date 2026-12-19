@@ -64,7 +64,8 @@ export async function settlePayment(env: SettleEnv, ev: SettleInput): Promise<Se
     if (r !== 'RACE') return r;
   }
   log('settle_race_unresolved', { paymentRef: ev.paymentRef });
-  return 'IGNORED';
+  // Throw (→ 500): the webhook records no event, so the bank retries; reconcile logs and moves on.
+  throw new Error('settle race unresolved');
 }
 
 async function settleOnce(env: SettleEnv, ev: SettleInput): Promise<SettleOutcome | 'RACE'> {
@@ -193,18 +194,44 @@ async function settleOnce(env: SettleEnv, ev: SettleInput): Promise<SettleOutcom
   if (!payUpd || payUpd.meta.changes === 0) return 'RACE';
 
   metric(env, 'payment_paid', { label: source });
+  // A failed enqueue leaves receipt_sent_at NULL; the cron re-sends it (resendReceipts).
+  await sendReceipt(env, { paymentId: pay.id, ref: pay.ref, amountSatang: pay.amount_satang, code: app.code, email: app.email });
+  return 'PAID';
+}
+
+/** D1/queue calls one settlePayment attempt may make at most (PAID path: 2 reads + batch + enqueue + mark). */
+export const SETTLE_MAX_CALLS = 5;
+/** Binding calls sendReceipt makes at most (enqueue + mark). */
+export const RECEIPT_CALLS = 2;
+
+/**
+ * Enqueues the receipt, then stamps payments.receipt_sent_at. Never throws: returns false if the
+ * receipt was not enqueued (it stays NULL and the cron retries). If the stamp alone fails the
+ * receipt may be sent twice — at-least-once, never lost.
+ */
+export async function sendReceipt(
+  env: Pick<Env, 'DB' | 'NOTIFY_QUEUE'>,
+  r: { paymentId: string; ref: string; amountSatang: number; code: string; email: string },
+): Promise<boolean> {
   try {
     await enqueueEmail(env, {
-      to: app.email,
-      subject: `ใบเสร็จค่าสมัคร ${app.code}`,
+      to: r.email,
+      subject: `ใบเสร็จค่าสมัคร ${r.code}`,
       text:
-        `ได้รับชำระค่าสมัครสำหรับใบสมัคร ${app.code} จำนวน ${formatBaht(pay.amount_satang)} บาท เรียบร้อยแล้ว\n` +
-        `เลขอ้างอิงการชำระเงิน: ${pay.ref}\n` +
+        `ได้รับชำระค่าสมัครสำหรับใบสมัคร ${r.code} จำนวน ${formatBaht(r.amountSatang)} บาท เรียบร้อยแล้ว\n` +
+        `เลขอ้างอิงการชำระเงิน: ${r.ref}\n` +
         `ใบสมัครของคุณอยู่ระหว่างการตรวจสอบ`,
     });
   } catch (err) {
-    // The payment is settled; a lost receipt must not fail the webhook (a retry would not resend it).
-    console.error(JSON.stringify({ level: 'error', msg: 'receipt_enqueue_failed', paymentRef: pay.ref, errorName: (err as Error).name }));
+    console.error(JSON.stringify({ level: 'error', msg: 'receipt_enqueue_failed', paymentRef: r.ref, errorName: (err as Error).name }));
+    return false;
   }
-  return 'PAID';
+  try {
+    await env.DB.prepare('UPDATE payments SET receipt_sent_at = ? WHERE id = ? AND receipt_sent_at IS NULL')
+      .bind(new Date().toISOString(), r.paymentId)
+      .run();
+  } catch (err) {
+    console.error(JSON.stringify({ level: 'error', msg: 'receipt_mark_failed', paymentRef: r.ref, errorName: (err as Error).name }));
+  }
+  return true;
 }
