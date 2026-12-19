@@ -98,7 +98,7 @@ describe('payment cron', () => {
   });
 
   it('runScheduled runs expire then reconcile; jobs are a list; scheduled() wires it via waitUntil', async () => {
-    expect(jobs.map((j) => j.name)).toEqual(['expirePayments', 'reconcilePayments']);
+    expect(jobs.map((j) => j.name).slice(0, 2)).toEqual(['expirePayments', 'reconcilePayments']);
     const { appId } = await seedApp();
     // past due AND old: expire runs first, then reconcile sees it as recently EXPIRED (stamped) and checks it
     const p = await seedPayment(appId, { createdAt: ago(20 * 60_000), expiresAt: ago(1000) });

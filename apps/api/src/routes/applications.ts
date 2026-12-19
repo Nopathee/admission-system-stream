@@ -145,3 +145,22 @@ applicationRoutes.post('/applications/:id/submit', async (c) => {
   );
   return c.json(await applicationView(c.env, updated));
 });
+
+/**
+ * Confirm / forfeit an admission: only while the round is ANNOUNCED and before confirm_deadline (else 409
+ * DEADLINE_PASSED). The status change goes through applyTransition (state machine → 409 on a wrong
+ * status, e.g. confirming twice; guarded UPDATE, so racing the deadline cron has exactly one winner),
+ * audited as the applicant. No email is sent (none specified).
+ */
+for (const [action, event] of [['confirm', 'CONFIRM'], ['forfeit', 'FORFEIT']] as const) {
+  applicationRoutes.post(`/applications/:id/${action}`, async (c) => {
+    const applicant = c.get('applicant');
+    const row = await ownedApplication(c.env, c.req.param('id'), applicant.id);
+    const [round] = await drizzle(c.env.DB).select().from(rounds).where(eq(rounds.id, row.roundId)).limit(1);
+    if (!round || round.phase !== 'ANNOUNCED' || !(Date.now() < Date.parse(round.confirmDeadline))) {
+      throw new ApiError(409, 'DEADLINE_PASSED');
+    }
+    const updated = await applyTransition(c.env, row.id, event, { kind: 'applicant', applicantId: applicant.id });
+    return c.json(await applicationView(c.env, updated));
+  });
+}

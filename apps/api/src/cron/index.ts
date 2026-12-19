@@ -3,6 +3,7 @@ import { metric } from '../lib/metrics';
 import { getGateway } from '../payments/gateway';
 import { CANCEL_CALLS_PER_SIBLING, cancelSibling, siblingsOfPaid } from '../services/cancel-siblings';
 import type { Sibling } from '../services/cancel-siblings';
+import { FORFEIT_D1_CALLS, forfeitAdmitted } from '../services/rounds';
 import { RECEIPT_CALLS, SETTLE_MAX_CALLS, sendReceipt, settlePayment } from '../services/settle';
 import type { SettleOutcome } from '../services/settle';
 
@@ -30,9 +31,11 @@ const CANCEL_RETRY_BATCH = 3;
 type Candidate = { id: string; ref: string; provider_ref: string };
 /**
  * Free plan: 50 subrequests per invocation, and we assume every binding call (D1 statement or batch,
- * queue send, service-binding fetch) counts. The payment jobs keep to 30 so later cron jobs in the same
- * invocation (round advance, alerts) have headroom.
+ * queue send, service-binding fetch) counts. All cron jobs of one invocation together stay ≤ 45 (5 spare):
+ * payments 30 + rounds ROUNDS_CRON_CALL_BUDGET (6) = 36, leaving 9 for later jobs (alerts).
  */
+export const CRON_CALL_LIMIT = 45;
+/** The payment jobs keep to 30 so later cron jobs in the same invocation (round advance, alerts) have headroom. */
 export const PAYMENT_CRON_CALL_BUDGET = 30;
 /** expirePayments makes exactly one call; reconcile gets the rest. */
 const RECONCILE_CALL_BUDGET = PAYMENT_CRON_CALL_BUDGET - 1;
@@ -273,10 +276,56 @@ export async function reconcilePayments(
   return out;
 }
 
-/** Run in order every minute. Later tasks append (autoAdvanceRounds, checkAlerts). */
+/** ADMITTED applications forfeited per cron run: one sendBatch chunk of ≤ 100 emails each. */
+const ROUND_FORFEIT_EMAIL_CHUNKS = 4;
+const ROUND_FORFEIT_PER_RUN = ROUND_FORFEIT_EMAIL_CHUNKS * 100;
+/**
+ * autoAdvanceRounds' fixed worst case: 1 select of the due round + one atomic batch (OPEN → REVIEW, or
+ * forfeit + close) + ROUND_FORFEIT_EMAIL_CHUNKS queue sendBatch calls = 6.
+ */
+export const ROUNDS_CRON_CALL_BUDGET = 1 + FORFEIT_D1_CALLS + ROUND_FORFEIT_EMAIL_CHUNKS;
+
+export type AdvanceResult = { roundId: string | null; action: 'NONE' | 'REVIEW' | 'FORFEIT'; forfeited: number; closed: boolean };
+
+/**
+ * Time-driven round phases, at most one round per run (only one round is open at a time):
+ * - OPEN and now ≥ closes_at → REVIEW (ROUND_ADVANCED audit, actor system).
+ * - ANNOUNCED and now ≥ confirm_deadline → forfeitAdmitted (system, emailed), ≤ ROUND_FORFEIT_PER_RUN per
+ *   run so the call count stays fixed; the same batch closes the round once no ADMITTED is left (a very
+ *   large round finishes over a few minutes).
+ * Never REVIEW → ANNOUNCED: announcing stays a staff action. Phase changes are guarded in SQL, so a
+ * concurrent staff advance or a second cron run changes nothing twice.
+ */
+export async function autoAdvanceRounds(env: Pick<Env, 'DB' | 'NOTIFY_QUEUE'>, now: Date): Promise<AdvanceResult> {
+  const at = now.toISOString();
+  const round = await env.DB.prepare(
+    `SELECT id, phase FROM rounds
+     WHERE (phase = 'OPEN' AND julianday(closes_at) <= julianday(?))
+        OR (phase = 'ANNOUNCED' AND julianday(confirm_deadline) <= julianday(?))
+     ORDER BY opens_at ASC LIMIT 1`,
+  ).bind(at, at).first<{ id: string; phase: 'OPEN' | 'ANNOUNCED' }>();
+  if (!round) return { roundId: null, action: 'NONE', forfeited: 0, closed: false };
+
+  if (round.phase === 'OPEN') {
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE rounds SET phase = 'REVIEW' WHERE id = ? AND phase = 'OPEN' AND julianday(closes_at) <= julianday(?)`).bind(round.id, at),
+      env.DB.prepare(
+        `INSERT INTO audit_logs (id, actor, action, entity, entity_id, before, after, created_at)
+         SELECT ?, 'system', 'ROUND_ADVANCED', 'round', ?, ?, ?, ? WHERE changes() > 0`,
+      ).bind(crypto.randomUUID(), round.id, JSON.stringify({ phase: 'OPEN' }), JSON.stringify({ phase: 'REVIEW' }), new Date().toISOString()),
+    ]);
+    return { roundId: round.id, action: 'REVIEW', forfeited: 0, closed: false };
+  }
+
+  const r = await forfeitAdmitted(env, round.id, { kind: 'system' }, { limit: ROUND_FORFEIT_PER_RUN, closeAt: now });
+  return { roundId: round.id, action: 'FORFEIT', forfeited: r.forfeited, closed: r.closed };
+}
+
+/** Run in order every minute. Later tasks append (checkAlerts). */
 export const jobs: CronJob[] = [
   { name: 'expirePayments', run: expirePayments },
   { name: 'reconcilePayments', run: (env, now) => reconcilePayments(env, now) },
+  { name: 'autoAdvanceRounds', run: autoAdvanceRounds },
 ];
 
 export async function runScheduled(controller: ScheduledController, env: Env): Promise<void> {

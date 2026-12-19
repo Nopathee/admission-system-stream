@@ -1,9 +1,8 @@
-import { nextPhase, transition } from '@adm/shared';
+import { nextPhase, transition, TransitionError } from '@adm/shared';
 import type { Actor, ApplicationEvent, ApplicationStatus, RoundPhase } from '@adm/shared';
 import type { EmailMessage, Env } from '../env';
 import { ApiError } from '../lib/errors';
 import { actorLabel, writeAudit } from '../lib/audit';
-import { applyTransition } from './applications';
 import type { RoundRow } from './applications';
 
 const SYSTEM: Actor = { kind: 'system' };
@@ -141,30 +140,92 @@ export async function announceRound(env: Pick<Env, 'DB' | 'NOTIFY_QUEUE'>, round
   };
 }
 
+export type ForfeitOptions = {
+  /** Forfeit at most this many (lowest id first); the rest stay ADMITTED for a later call. Default: all. */
+  limit?: number;
+  /**
+   * Cron mode: forfeit only while the round is ANNOUNCED and `now` ≥ its confirm_deadline (re-checked
+   * inside the batch), and in the same batch move the round ANNOUNCED → CLOSED (+ ROUND_ADVANCED audit)
+   * once no ADMITTED application is left.
+   */
+  closeAt?: Date;
+};
+
+export type ForfeitResult = { forfeited: number; closed: boolean; emailsFailed: number };
+
+/** D1 calls forfeitAdmitted makes, whatever the number of applications (one atomic batch). */
+export const FORFEIT_D1_CALLS = 1;
+
 /**
- * Every ADMITTED application of the round → FORFEITED (via applyTransition, so state machine + audit),
- * each emailed `สละสิทธิ์อัตโนมัติ - {code}`. `actor` must be allowed to FORFEIT (system). The caller decides when (cron: after confirm_deadline;
- * demo advance: immediately). Returns how many were forfeited. Lost races (applicant confirmed
- * meanwhile) are skipped.
+ * ADMITTED → FORFEITED for the round, set-based like announceRound: one atomic D1 batch of
+ * `INSERT…SELECT` audit rows + a guarded `UPDATE … WHERE status = 'ADMITTED' RETURNING`, so a constant
+ * number of D1 calls whatever the number of applications. The guarded UPDATE makes it race-safe against
+ * an applicant's confirm (applyTransition's own guarded UPDATE): exactly one of them wins per application.
+ * Only the rows this call changed are emailed `สละสิทธิ์อัตโนมัติ - {code}` (sendBatch chunks of ≤ 100).
+ */
+export async function forfeitAdmitted(
+  env: Pick<Env, 'DB' | 'NOTIFY_QUEUE'>,
+  roundId: string,
+  actor: Actor,
+  opts: ForfeitOptions = {},
+): Promise<ForfeitResult> {
+  // State-machine check before writing: every row moved is ADMITTED, so one check covers them all
+  // (throws INVALID_TRANSITION / FORBIDDEN_ACTOR, e.g. for a staff actor).
+  try {
+    transition('ADMITTED', 'FORFEIT', actor);
+  } catch (e) {
+    if (e instanceof TransitionError) throw new ApiError(409, e.code);
+    throw e;
+  }
+  const now = new Date().toISOString();
+  const label = actorLabel(actor);
+  const db = env.DB;
+  const limit = opts.limit ?? -1; // SQLite: a negative LIMIT means no limit
+  // Same selection for the audit INSERT and the UPDATE: inside one batch (a transaction), so they agree.
+  const dueGuard = opts.closeAt
+    ? `AND EXISTS (SELECT 1 FROM rounds WHERE id = ? AND phase = 'ANNOUNCED' AND julianday(confirm_deadline) <= julianday(?))`
+    : '';
+  const dueBinds = opts.closeAt ? [roundId, opts.closeAt.toISOString()] : [];
+  const pick = `id IN (SELECT id FROM applications WHERE round_id = ? AND status = 'ADMITTED' ${dueGuard} ORDER BY id LIMIT ?)`;
+  const pickBinds = [roundId, ...dueBinds, limit];
+
+  const stmts: D1PreparedStatement[] = [
+    db.prepare(
+      `INSERT INTO audit_logs (id, actor, action, entity, entity_id, before, after, created_at)
+       SELECT lower(hex(randomblob(16))), ?, 'FORFEIT', 'application', id, json_object('status', status), json_object('status', 'FORFEITED'), ?
+       FROM applications WHERE ${pick}`,
+    ).bind(label, now, ...pickBinds),
+    db.prepare(
+      `UPDATE applications SET status = 'FORFEITED', updated_at = ? WHERE ${pick} AND status = 'ADMITTED'
+       RETURNING code, (SELECT email FROM applicants WHERE applicants.id = applications.applicant_id) AS email`,
+    ).bind(now, ...pickBinds),
+  ];
+  if (opts.closeAt) {
+    stmts.push(
+      db.prepare(
+        `UPDATE rounds SET phase = 'CLOSED' WHERE id = ? AND phase = 'ANNOUNCED' AND julianday(confirm_deadline) <= julianday(?)
+           AND NOT EXISTS (SELECT 1 FROM applications WHERE round_id = ? AND status = 'ADMITTED')`,
+      ).bind(roundId, opts.closeAt.toISOString(), roundId),
+      db.prepare(
+        `INSERT INTO audit_logs (id, actor, action, entity, entity_id, before, after, created_at)
+         SELECT ?, ?, 'ROUND_ADVANCED', 'round', ?, ?, ?, ? WHERE changes() > 0`,
+      ).bind(crypto.randomUUID(), label, roundId, JSON.stringify({ phase: 'ANNOUNCED' }), JSON.stringify({ phase: 'CLOSED' }), now),
+    );
+  }
+  const res = await db.batch(stmts);
+  const rows = (res[1]?.results ?? []) as { code: string; email: string }[];
+  const emailsFailed = await enqueueEmails(env, rows.map((r) => forfeitEmail(r.email, r.code)));
+  return { forfeited: rows.length, closed: opts.closeAt ? (res[2]?.meta.changes ?? 0) > 0 : false, emailsFailed };
+}
+
+/**
+ * Every ADMITTED application of the round → FORFEITED (set-based, see forfeitAdmitted), each emailed
+ * `สละสิทธิ์อัตโนมัติ - {code}`. `actor` must be allowed to FORFEIT (system). The caller decides when
+ * (demo advance: immediately, ignoring the deadline). Returns how many were forfeited; applications an
+ * applicant confirmed meanwhile are left alone.
  */
 export async function forfeitExpired(env: Pick<Env, 'DB' | 'NOTIFY_QUEUE'>, roundId: string, actor: Actor): Promise<number> {
-  const { results } = await env.DB.prepare(
-    `SELECT a.id AS id, a.code AS code, ap.email AS email FROM applications a JOIN applicants ap ON ap.id = a.applicant_id
-     WHERE a.round_id = ? AND a.status = 'ADMITTED'`,
-  ).bind(roundId).all<{ id: string; code: string; email: string }>();
-  const emails: EmailMessage[] = [];
-  for (const r of results) {
-    try {
-      await applyTransition(env, r.id, 'FORFEIT', actor);
-    } catch (e) {
-      // Lost a race (applicant confirmed meanwhile): skip. A forbidden actor is a caller bug: rethrow.
-      if (e instanceof ApiError && (e.code === 'INVALID_TRANSITION' || e.code === 'CONFLICT')) continue;
-      throw e;
-    }
-    emails.push(forfeitEmail(r.email, r.code));
-  }
-  await enqueueEmails(env, emails);
-  return emails.length;
+  return (await forfeitAdmitted(env, roundId, actor)).forfeited;
 }
 
 /**
