@@ -28,13 +28,20 @@ export interface Env {
   MOCK_BANK_API_KEY: string;
   TURNSTILE_SECRET: string;
   CF_AE_TOKEN: string;
+
+  /** Test runner only (vitest bindings): JWKS JSON trusted instead of the team certs when ENVIRONMENT === 'test'. */
+  ACCESS_TEST_JWKS?: string;
 }
+
+export type StaffRole = 'reviewer' | 'admin';
 
 export type AppVariables = {
   requestId: string;
   actorKind: 'applicant' | 'staff' | 'system' | 'anonymous';
   /** Set by applicantAuth. */
   applicant: { id: string; email: string };
+  /** Set by staffAuth. */
+  staff: { email: string; role: StaffRole };
 };
 
 export type AppEnv = { Bindings: Env; Variables: AppVariables };

@@ -246,7 +246,7 @@ describe('originCheck', () => {
     const bad = await postJson(e, '/api/admin/anything', {}, { origin: WEB });
     expect(bad.status).toBe(403);
     const ok = await postJson(e, '/api/admin/anything', {}, { origin: ADMIN });
-    expect(ok.status).toBe(404); // passes the origin check, no such route yet
+    expect(ok.status).toBe(401); // passes the origin check, then staff auth (no Access JWT)
   });
 
   it('GET is not origin-checked', async () => {

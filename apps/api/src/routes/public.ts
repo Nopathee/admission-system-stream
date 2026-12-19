@@ -7,7 +7,7 @@ import { currentRound } from '../services/applications';
 
 export const publicRoutes = new Hono<AppEnv>();
 
-const PROGRAMS_KEY = 'programs:active';
+export const PROGRAMS_KEY = 'programs:active';
 
 publicRoutes.get('/programs', async (c) => {
   const cached = await c.env.CACHE.get(PROGRAMS_KEY);

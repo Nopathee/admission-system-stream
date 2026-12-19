@@ -1,28 +1,18 @@
 import { Hono } from 'hono';
-import { drizzle } from 'drizzle-orm/d1';
-import { and, eq } from 'drizzle-orm';
 import { EDITABLE_STATUSES } from '@adm/shared';
 import type { ApplicationStatus } from '@adm/shared';
 import type { AppEnv } from '../env';
-import { documents } from '../db/schema';
 import { ApiError } from '../lib/errors';
 import { writeAudit } from '../lib/audit';
 import { applicantAuth } from '../middleware/applicant-auth';
 import { ownedApplication } from '../services/applications';
+import { documentDownload, parseKind } from '../services/documents';
 
 export const documentRoutes = new Hono<AppEnv>();
 documentRoutes.use('/applications/:id/documents/*', applicantAuth);
 
 const MAX_BYTES = 5_242_880;
 const SNIFF_BYTES = 8;
-type Kind = 'PHOTO' | 'TRANSCRIPT';
-const EXT: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'application/pdf': 'pdf' };
-
-function parseKind(raw: string): Kind {
-  if (raw === 'PHOTO' || raw === 'TRANSCRIPT') return raw;
-  throw new ApiError(404, 'NOT_FOUND');
-}
-
 function sniff(b: Uint8Array): string | null {
   if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
   if (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
@@ -141,21 +131,5 @@ documentRoutes.put('/applications/:id/documents/:kind', async (c) => {
 
 documentRoutes.get('/applications/:id/documents/:kind', async (c) => {
   const row = await ownedApplication(c.env, c.req.param('id'), c.get('applicant').id);
-  const kind = parseKind(c.req.param('kind'));
-  const [doc] = await drizzle(c.env.DB)
-    .select()
-    .from(documents)
-    .where(and(eq(documents.applicationId, row.id), eq(documents.kind, kind)))
-    .limit(1);
-  if (!doc) throw new ApiError(404, 'NOT_FOUND');
-  const obj = await c.env.FILES.get(doc.r2Key);
-  if (!obj) throw new ApiError(404, 'NOT_FOUND');
-  return new Response(obj.body, {
-    headers: {
-      'content-type': doc.mime,
-      'content-length': String(doc.size),
-      'content-disposition': `attachment; filename="${kind.toLowerCase()}.${EXT[doc.mime] ?? 'bin'}"`,
-      'cache-control': 'private, no-store',
-    },
-  });
+  return documentDownload(c.env, row.id, parseKind(c.req.param('kind')));
 });

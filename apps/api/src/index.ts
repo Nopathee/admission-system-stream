@@ -10,6 +10,7 @@ import { applicationRoutes } from './routes/applications';
 import { documentRoutes } from './routes/documents';
 import { paymentRoutes } from './routes/payments';
 import { webhookRoutes } from './routes/webhooks';
+import { adminRoutes } from './routes/admin/index';
 import { runScheduled } from './cron/index';
 import { originCheck } from './middleware/origin-check';
 import { handleDeadLetterBatch, handleNotifyBatch } from './lib/notify';
@@ -29,6 +30,7 @@ app.route('/api', applicationRoutes);
 app.route('/api', documentRoutes);
 app.route('/api', paymentRoutes);
 app.route('/api', webhookRoutes);
+app.route('/api/admin', adminRoutes);
 
 export default {
   fetch: app.fetch,
