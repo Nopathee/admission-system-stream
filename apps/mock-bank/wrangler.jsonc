@@ -1,0 +1,55 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "admission-mock-bank",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+
+  "vars": {
+    "ENVIRONMENT": "development",
+    "BILLER_ID": "010556999999901",
+    "WEBHOOK_URL": "http://localhost:5173/api/webhooks/mock-bank"
+  },
+
+  "d1_databases": [
+    { "binding": "DB", "database_name": "admission-bank-dev", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }
+  ],
+  "queues": {
+    "producers": [{ "binding": "WEBHOOK_JOBS", "queue": "webhook-jobs-dev" }],
+    "consumers": [{ "queue": "webhook-jobs-dev", "max_retries": 5 }]
+  },
+
+  "env": {
+    "staging": {
+      "name": "admission-mock-bank-staging",
+      "vars": {
+        "ENVIRONMENT": "staging",
+        "BILLER_ID": "010556999999901",
+        "WEBHOOK_URL": "<fill-in>"
+      },
+      "d1_databases": [
+        { "binding": "DB", "database_name": "admission-bank-staging", "database_id": "<fill-in>", "migrations_dir": "migrations" }
+      ],
+      "queues": {
+        "producers": [{ "binding": "WEBHOOK_JOBS", "queue": "webhook-jobs-staging" }],
+        "consumers": [{ "queue": "webhook-jobs-staging", "max_retries": 5 }]
+      }
+    },
+    "production": {
+      "name": "admission-mock-bank-production",
+      "vars": {
+        "ENVIRONMENT": "production",
+        "BILLER_ID": "010556999999901",
+        "WEBHOOK_URL": "<fill-in>"
+      },
+      "d1_databases": [
+        { "binding": "DB", "database_name": "admission-bank-production", "database_id": "<fill-in>", "migrations_dir": "migrations" }
+      ],
+      "queues": {
+        "producers": [{ "binding": "WEBHOOK_JOBS", "queue": "webhook-jobs-production" }],
+        "consumers": [{ "queue": "webhook-jobs-production", "max_retries": 5 }]
+      }
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "@adm/mock-bank",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@adm/shared": "workspace:*",
+    "hono": "^4"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "@cloudflare/workers-types": "^4",
+    "vite": "^7",
+    "vitest": "^4.1.0",
+    "wrangler": "^4"
+  }
+}

@@ -1,0 +1,206 @@
+import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
+import { env, applyD1Migrations, createExecutionContext } from 'cloudflare:test';
+import { parseBillPaymentPayload, verifyWebhookSignature, type WebhookEvent } from '@adm/shared';
+import worker from '../src/index';
+import type { Env, WebhookJob } from '../src/env';
+
+beforeAll(async () => {
+  await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+});
+afterEach(() => vi.restoreAllMocks());
+
+const ORIGIN = 'https://bank.test';
+const AUTH = { Authorization: `Bearer ${env.API_KEY}`, 'Content-Type': 'application/json' };
+
+function makeEnv() {
+  const sent: WebhookJob[] = [];
+  const e: Env = { ...env, WEBHOOK_JOBS: { send: async (m: WebhookJob) => void sent.push(m) } as unknown as Queue<WebhookJob> };
+  return { e, sent };
+}
+async function req(path: string, init?: RequestInit, e: Env = env) {
+  return worker.fetch(new Request(`${ORIGIN}${path}`, init), e, createExecutionContext());
+}
+let n = 0;
+async function createCharge(e: Env = env, amountSatang = 150000) {
+  n++;
+  const res = await req('/charges', {
+    method: 'POST', headers: AUTH,
+    body: JSON.stringify({ paymentRef: `PAY${n}X${Date.now()}`, applicationCode: `APP${n}`, amountSatang, expiresAt: new Date(Date.now() + 900_000).toISOString() }),
+  }, e);
+  return { res, body: (await res.json()) as { providerRef: string; qrPayload: string } };
+}
+const uiPost = (path: string, body: unknown, e: Env, origin: string | null = ORIGIN) =>
+  req(path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(origin ? { Origin: origin } : {}) }, body: JSON.stringify(body) }, e);
+
+describe('charges API', () => {
+  it('rejects missing/wrong bearer with 401', async () => {
+    const body = JSON.stringify({ paymentRef: 'P1', applicationCode: 'A1', amountSatang: 100, expiresAt: new Date().toISOString() });
+    expect((await req('/charges', { method: 'POST', body })).status).toBe(401);
+    expect((await req('/charges', { method: 'POST', body, headers: { Authorization: 'Bearer nope' } })).status).toBe(401);
+    expect((await req('/charges/MBX')).status).toBe(401);
+  });
+
+  it('creates a charge whose QR parses back to ref2/amount', async () => {
+    const { res, body } = await createCharge(env, 123456);
+    expect(res.status).toBe(201);
+    expect(body.providerRef).toMatch(/^MB[A-Z0-9]{16}$/);
+    const parsed = parseBillPaymentPayload(body.qrPayload)!;
+    expect(parsed.billerId).toBe(env.BILLER_ID);
+    expect(parsed.ref1).toMatch(/^APP\d+$/);
+    expect(parsed.ref2).toMatch(/^PAY\d+X\d+$/);
+    expect(parsed.amountSatang).toBe(123456);
+  });
+
+  it('is idempotent on paymentRef', async () => {
+    const payload = { paymentRef: 'PAYIDEM1', applicationCode: 'APPIDEM', amountSatang: 5000, expiresAt: new Date().toISOString() };
+    const a = (await (await req('/charges', { method: 'POST', headers: AUTH, body: JSON.stringify(payload) })).json()) as { providerRef: string };
+    const b = (await (await req('/charges', { method: 'POST', headers: AUTH, body: JSON.stringify(payload) })).json()) as { providerRef: string };
+    expect(b.providerRef).toBe(a.providerRef);
+  });
+
+  it('validates input → 400', async () => {
+    const res = await req('/charges', { method: 'POST', headers: AUTH, body: JSON.stringify({ paymentRef: 'bad ref', applicationCode: 'A', amountSatang: -1, expiresAt: 'x' }) });
+    expect(res.status).toBe(400);
+  });
+
+  it('GET /charges/:ref returns status; 404 unknown', async () => {
+    const { body } = await createCharge();
+    const res = await req(`/charges/${body.providerRef}`, { headers: AUTH });
+    expect(await res.json()).toEqual({ providerRef: body.providerRef, status: 'PENDING', amountSatang: 150000 });
+    expect((await req('/charges/MBNOPE', { headers: AUTH })).status).toBe(404);
+  });
+});
+
+describe('pay + webhooks', () => {
+  it('pay success updates status and enqueues charge.succeeded', async () => {
+    const { e, sent } = makeEnv();
+    const { body } = await createCharge(e);
+    const res = await uiPost(`/charges/${body.providerRef}/pay`, { outcome: 'success' }, e); // no bearer needed
+    expect(res.status).toBe(200);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.badSignature).toBe(false);
+    expect(sent[0]!.event).toMatchObject({ type: 'charge.succeeded', providerRef: body.providerRef, amountSatang: 150000 });
+    const st = (await (await req(`/charges/${body.providerRef}`, { headers: AUTH })).json()) as { status: string };
+    expect(st.status).toBe('SUCCEEDED');
+    // already resolved → 409
+    expect((await uiPost(`/charges/${body.providerRef}/pay`, { outcome: 'fail' }, e)).status).toBe(409);
+  });
+
+  it('pay fail → charge.failed / FAILED', async () => {
+    const { e, sent } = makeEnv();
+    const { body } = await createCharge(e);
+    await uiPost(`/charges/${body.providerRef}/pay`, { outcome: 'fail' }, e);
+    expect(sent[0]!.event.type).toBe('charge.failed');
+  });
+
+  it('UI POST rejects cross-origin or missing Origin with 403', async () => {
+    const { e, sent } = makeEnv();
+    const { body } = await createCharge(e);
+    expect((await uiPost(`/charges/${body.providerRef}/pay`, { outcome: 'success' }, e, 'https://evil.test')).status).toBe(403);
+    expect((await uiPost(`/charges/${body.providerRef}/pay`, { outcome: 'success' }, e, null)).status).toBe(403);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('replay same reuses eventId; bad-signature flag set; replay before pay → 409', async () => {
+    const { e, sent } = makeEnv();
+    const { body } = await createCharge(e);
+    expect((await uiPost(`/charges/${body.providerRef}/replay`, { mode: 'same' }, e)).status).toBe(409);
+    await uiPost(`/charges/${body.providerRef}/pay`, { outcome: 'success' }, e);
+    await uiPost(`/charges/${body.providerRef}/replay`, { mode: 'same' }, e);
+    await uiPost(`/charges/${body.providerRef}/replay`, { mode: 'bad-signature' }, e);
+    expect(sent).toHaveLength(3);
+    expect(sent[1]!.event.eventId).toBe(sent[0]!.event.eventId);
+    expect(sent[1]!.badSignature).toBe(false);
+    expect(sent[2]!.badSignature).toBe(true);
+  });
+
+  it('expired charge can still be paid', async () => {
+    const { e, sent } = makeEnv();
+    const r = await req('/charges', { method: 'POST', headers: AUTH, body: JSON.stringify({ paymentRef: 'PAYEXP1', applicationCode: 'APPEXP', amountSatang: 100, expiresAt: '2020-01-01T00:00:00.000Z' }) }, e);
+    const { providerRef } = (await r.json()) as { providerRef: string };
+    expect((await uiPost(`/charges/${providerRef}/pay`, { outcome: 'success' }, e)).status).toBe(200);
+    expect(sent).toHaveLength(1);
+    expect(await (await req('/')).text()).toContain('หมดอายุ');
+  });
+
+  it('form post redirects back to /', async () => {
+    const { e } = makeEnv();
+    const { body } = await createCharge(e);
+    const res = await req(`/charges/${body.providerRef}/pay`, {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: ORIGIN }, body: 'outcome=success',
+    }, e);
+    expect(res.status).toBe(303);
+    expect(res.headers.get('Location')).toBe('/');
+  });
+});
+
+describe('queue consumer', () => {
+  const event: WebhookEvent = { eventId: 'EVT1', type: 'charge.succeeded', providerRef: 'MBX', paymentRef: 'PAY1', amountSatang: 100, occurredAt: '2026-12-20T00:00:00.000Z' };
+  function batch(job: WebhookJob, attempts = 1) {
+    const msg = { id: 'm1', body: job, attempts, ack: vi.fn(), retry: vi.fn() };
+    return { msg, b: { queue: 'webhook-jobs', messages: [msg], ackAll: vi.fn(), retryAll: vi.fn() } as unknown as MessageBatch<WebhookJob> };
+  }
+
+  it('POSTs a signed webhook that verifies', async () => {
+    const f = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok', { status: 200 }));
+    const { msg, b } = batch({ event, badSignature: false });
+    await worker.queue(b, env);
+    const [url, init] = f.mock.calls[0]!;
+    expect(String(url)).toBe(env.WEBHOOK_URL);
+    const h = new Headers((init as RequestInit).headers);
+    expect(h.get('X-Event-Id')).toBe('EVT1');
+    const bodyText = (init as RequestInit).body as string;
+    expect(JSON.parse(bodyText)).toEqual(event);
+    const ts = Number(h.get('X-Timestamp'));
+    expect(await verifyWebhookSignature(env.WEBHOOK_SECRET, ts, bodyText, h.get('X-Signature')!, Math.floor(Date.now() / 1000))).toBe('OK');
+    expect(msg.ack).toHaveBeenCalled();
+    expect(msg.retry).not.toHaveBeenCalled();
+  });
+
+  it('bad-signature mode signs with a wrong secret', async () => {
+    const f = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'));
+    await worker.queue(batch({ event, badSignature: true }).b, env);
+    const [, init] = f.mock.calls[0]!;
+    const h = new Headers((init as RequestInit).headers);
+    expect(await verifyWebhookSignature(env.WEBHOOK_SECRET, Number(h.get('X-Timestamp')), (init as RequestInit).body as string, h.get('X-Signature')!, Math.floor(Date.now() / 1000))).toBe('BAD_SIGNATURE');
+  });
+
+  it('500 → retry with backoff delay', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('boom', { status: 500 }));
+    const { msg, b } = batch({ event, badSignature: false }, 2);
+    await worker.queue(b, env);
+    expect(msg.retry).toHaveBeenCalledWith({ delaySeconds: 20 });
+    expect(msg.ack).not.toHaveBeenCalled();
+  });
+
+  it('network error → retry', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('down'));
+    const { msg, b } = batch({ event, badSignature: false }, 1);
+    await worker.queue(b, env);
+    expect(msg.retry).toHaveBeenCalledWith({ delaySeconds: 10 });
+  });
+});
+
+describe('UI', () => {
+  it('lists charges with buttons and escapes values', async () => {
+    await env.DB.prepare('INSERT INTO charges (provider_ref, payment_ref, application_code, amount_satang, expires_at, qr_payload, created_at) VALUES (?,?,?,?,?,?,?)')
+      .bind('MBUI1', 'PAYUI1', 'APP<b>UI', 250000, new Date(Date.now() + 900_000).toISOString(), 'x', new Date().toISOString()).run();
+    const html = await (await req('/')).text();
+    expect(html).toContain('จ่ายสำเร็จ');
+    expect(html).toContain('จ่ายไม่สำเร็จ');
+    expect(html).toContain('ส่ง webhook ซ้ำ');
+    expect(html).toContain('ส่ง webhook ลายเซ็นผิด');
+    expect(html).toContain('2,500.00');
+    expect(html).not.toContain('APP<b>UI');
+    expect(html).toContain('APP&lt;b&gt;UI');
+  });
+
+  it('/pay finds the charge from a pasted payload', async () => {
+    const { body } = await createCharge(env, 77700);
+    const html = await (await req(`/pay?payload=${encodeURIComponent(body.qrPayload)}`)).text();
+    expect(html).toContain(body.providerRef);
+    expect(html).toContain('777.00');
+    const bad = await (await req('/pay?payload=garbage')).text();
+    expect(bad).toContain('QR');
+  });
+});

@@ -55,6 +55,31 @@ importers:
         specifier: ^4
         version: 4.176.0(@types/node@26.6.12)(vitest@4.1.12(@types/node@26.6.12)(vite@7.3.8(@types/node@26.6.12)(tsx@4.23.16)))
 
+  apps/mock-bank:
+    dependencies:
+      '@adm/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      hono:
+        specifier: ^4
+        version: 4.13.27
+    devDependencies:
+      '@cloudflare/vitest-pool-workers':
+        specifier: ^0.23.0
+        version: 0.23.0(@cloudflare/workers-types@4.20260702.1)(@vitest/runner@4.1.12)(@vitest/snapshot@4.1.12)(vitest@4.1.12(@types/node@26.6.12)(vite@7.3.8(@types/node@26.6.12)(tsx@4.23.16)))
+      '@cloudflare/workers-types':
+        specifier: ^4
+        version: 4.20260702.1
+      vite:
+        specifier: ^7
+        version: 7.3.8(@types/node@26.6.12)(tsx@4.23.16)
+      vitest:
+        specifier: ^4.1.0
+        version: 4.1.12(@types/node@26.6.12)(vite@7.3.8(@types/node@26.6.12)(tsx@4.23.16))
+      wrangler:
+        specifier: ^4
+        version: 4.176.0(@types/node@26.6.12)(vitest@4.1.12(@types/node@26.6.12)(vite@7.3.8(@types/node@26.6.12)(tsx@4.23.16)))
+
   packages/shared:
     dependencies:
       zod:
