@@ -1,4 +1,4 @@
-import { sqliteTable, text, integer, unique } from 'drizzle-orm/sqlite-core';
+import { sqliteTable, text, integer, unique, index } from 'drizzle-orm/sqlite-core';
 
 export const programs = sqliteTable('programs', {
   id: text('id').primaryKey(),
@@ -96,20 +96,28 @@ export const staff = sqliteTable('staff', {
   role: text('role', { enum: ['reviewer', 'admin'] }).notNull(),
 });
 
-export const otpChallenges = sqliteTable('otp_challenges', {
-  id: text('id').primaryKey(),
-  email: text('email').notNull(),
-  codeHash: text('code_hash').notNull(),
-  attempts: integer('attempts').notNull().default(0),
-  expiresAt: text('expires_at').notNull(),
-  consumedAt: text('consumed_at'),
-});
+export const otpChallenges = sqliteTable(
+  'otp_challenges',
+  {
+    id: text('id').primaryKey(),
+    email: text('email').notNull(),
+    codeHash: text('code_hash').notNull(),
+    attempts: integer('attempts').notNull().default(0),
+    expiresAt: text('expires_at').notNull(),
+    consumedAt: text('consumed_at'),
+  },
+  (t) => [index('otp_challenges_email_idx').on(t.email)],
+);
 
-export const sessions = sqliteTable('sessions', {
-  idHash: text('id_hash').primaryKey(),
-  applicantId: text('applicant_id').notNull(),
-  expiresAt: text('expires_at').notNull(),
-});
+export const sessions = sqliteTable(
+  'sessions',
+  {
+    idHash: text('id_hash').primaryKey(),
+    applicantId: text('applicant_id').notNull(),
+    expiresAt: text('expires_at').notNull(),
+  },
+  (t) => [index('sessions_expires_at_idx').on(t.expiresAt)],
+);
 
 export const rateCounters = sqliteTable('rate_counters', {
   key: text('key').primaryKey(),

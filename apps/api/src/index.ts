@@ -4,6 +4,9 @@ import { requestId } from './middleware/request-id';
 import { securityHeaders } from './middleware/security-headers';
 import { onError, onNotFound } from './lib/errors';
 import { health } from './routes/health';
+import { auth } from './routes/auth';
+import { originCheck } from './middleware/origin-check';
+import { handleDeadLetterBatch, handleNotifyBatch } from './lib/notify';
 
 export const app = new Hono<AppEnv>();
 
@@ -11,12 +14,20 @@ app.use('*', securityHeaders);
 app.use('*', requestId);
 app.onError(onError);
 app.notFound(onNotFound);
+app.use('/api/*', originCheck);
 
 app.route('/api', health);
+app.route('/api', auth);
 
 export default {
   fetch: app.fetch,
-  // Filled in by later tasks (cron: Task 9; queue consumers: Task 10).
+  // Filled in by a later task (cron: Task 9).
   async scheduled(): Promise<void> {},
-  async queue(): Promise<void> {},
+  async queue(batch, env): Promise<void> {
+    // DLQ names start with "notifications-dlq", so test that prefix first.
+    if (batch.queue.startsWith('notifications-dlq')) return handleDeadLetterBatch(batch, env);
+    if (batch.queue.startsWith('notifications')) return handleNotifyBatch(batch, env);
+    console.error(JSON.stringify({ level: 'error', msg: 'unknown queue', queue: batch.queue }));
+    batch.retryAll();
+  },
 } satisfies ExportedHandler<Env, EmailMessage>;

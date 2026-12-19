@@ -33,6 +33,8 @@ export interface Env {
 export type AppVariables = {
   requestId: string;
   actorKind: 'applicant' | 'staff' | 'system' | 'anonymous';
+  /** Set by applicantAuth. */
+  applicant: { id: string; email: string };
 };
 
 export type AppEnv = { Bindings: Env; Variables: AppVariables };
