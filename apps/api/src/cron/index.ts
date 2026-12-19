@@ -373,9 +373,10 @@ export type AlertsResult = {
  * - ERROR_RATE: 5xx > 5 % of ≥ 20 requests in the last 5 minutes (skipped, never resolved, while the
  *   trend query is unavailable — e.g. CF_ACCOUNT_ID / CF_AE_TOKEN unset in local dev);
  * - HEALTH_CHECK: the GET /api/health probes (D1, KV, R2) fail;
- * - DEAD_LETTERS: dead_letters rows newer than the latest DEAD_LETTERS alert (whether open or not).
+ * - DEAD_LETTERS: dead_letters rows in (latest DEAD_LETTERS alert, now] (that alert open or not).
  * A firing kind opens an alert unless one of its kind opened within 15 minutes is still open (guarded in
- * SQL, so concurrent runs cannot both open one); each opened alert is emailed to ALERT_EMAIL as
+ * SQL, so concurrent runs cannot both open one), resolving its older open alerts in the same batch so at
+ * most one per kind is open (a condition lasting longer re-alerts every 15 minutes); each opened alert is emailed to ALERT_EMAIL as
  * `[ALERT] {kind}`. A cleared condition resolves every open alert of its kind (no email). An email that
  * fails is logged and skipped: the alert row (shown on the dashboard) is already committed.
  */
@@ -386,9 +387,13 @@ export async function checkAlerts(env: Env, now: Date, deps: AlertDeps = {}): Pr
     (deps.errorRate ?? queryErrorRate)(env, now).catch(() => null),
   ]);
   const dl = await env.DB.prepare(
+    // Window (latest DEAD_LETTERS alert, now]: alerts are stamped with the scheduled time but dead letters
+    // with wall-clock time, so without the upper bound one written just after `now` would count again
+    // at every later run.
     `SELECT COUNT(*) AS n FROM dead_letters
-     WHERE created_at > COALESCE((SELECT MAX(created_at) FROM alerts WHERE kind = 'DEAD_LETTERS'), '')`,
-  ).first<{ n: number }>();
+     WHERE created_at > COALESCE((SELECT MAX(created_at) FROM alerts WHERE kind = 'DEAD_LETTERS'), '')
+       AND created_at <= ?`,
+  ).bind(at).first<{ n: number }>();
   const newDeadLetters = Number(dl?.n ?? 0);
 
   /** kind → message when firing, null when clear, undefined when unknown (leave as is). */
@@ -405,18 +410,33 @@ export async function checkAlerts(env: Env, now: Date, deps: AlertDeps = {}): Pr
   const out: AlertsResult = { opened: [], resolved: [], deduped: [], errorRateAvailable: rate !== null };
   const dedupeSince = new Date(now.getTime() - ALERT_DEDUPE_MS).toISOString();
   const entries = [...state.entries()];
-  const stmts = entries.map(([kind, message]) =>
-    message === null
-      ? env.DB.prepare(`UPDATE alerts SET resolved_at = ? WHERE kind = ? AND resolved_at IS NULL`).bind(at, kind)
-      : env.DB.prepare(
-          `INSERT INTO alerts (id, kind, message, created_at) SELECT ?, ?, ?, ?
-           WHERE NOT EXISTS (SELECT 1 FROM alerts WHERE kind = ? AND resolved_at IS NULL AND created_at > ?)`,
-        ).bind(crypto.randomUUID(), kind, message, at, kind, dedupeSince),
-  );
+  // Per kind: clear → resolve every open row. Firing → unless one opened < 15 min ago is still open
+  // (same guard on both statements; one batch is one transaction), resolve the older open rows and
+  // open a new one, so at most one alert per kind is ever open.
+  const recentOpen = `EXISTS (SELECT 1 FROM alerts WHERE kind = ? AND resolved_at IS NULL AND created_at > ?)`;
+  const stmts: D1PreparedStatement[] = [];
+  /** Index in `stmts` of the statement whose changes say what happened to each kind. */
+  const decisive: number[] = [];
+  for (const [kind, message] of entries) {
+    if (message === null) {
+      decisive.push(stmts.push(env.DB.prepare(`UPDATE alerts SET resolved_at = ? WHERE kind = ? AND resolved_at IS NULL`).bind(at, kind)) - 1);
+      continue;
+    }
+    stmts.push(
+      env.DB.prepare(`UPDATE alerts SET resolved_at = ? WHERE kind = ? AND resolved_at IS NULL AND NOT ${recentOpen}`)
+        .bind(at, kind, kind, dedupeSince),
+    );
+    decisive.push(
+      stmts.push(
+        env.DB.prepare(`INSERT INTO alerts (id, kind, message, created_at) SELECT ?, ?, ?, ? WHERE NOT ${recentOpen}`)
+          .bind(crypto.randomUUID(), kind, message, at, kind, dedupeSince),
+      ) - 1,
+    );
+  }
   const results = await env.DB.batch(stmts);
   const opened: [AlertKind, string][] = [];
   for (const [i, [kind, message]] of entries.entries()) {
-    const changed = (results[i]?.meta.changes ?? 0) > 0;
+    const changed = (results[decisive[i]!]?.meta.changes ?? 0) > 0;
     if (message === null) {
       if (changed) out.resolved.push(kind);
     } else if (changed) {

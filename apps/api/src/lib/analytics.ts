@@ -57,6 +57,23 @@ const isoTime = (v: unknown): string => {
   return Number.isNaN(d.getTime()) ? String(v) : d.toISOString();
 };
 
+const BUCKET_MS = 5 * 60_000;
+
+/**
+ * Every 5-minute bucket from the one holding `now − minutes` to the one holding `now` (epoch-aligned,
+ * as toStartOfInterval is), with AE's buckets filled in and empty ones zero. AE buckets off the grid
+ * (clock skew) are kept. Sorted by time.
+ */
+function zeroFill(rows: TrendBucket[], minutes: number, now: Date): TrendBucket[] {
+  const byT = new Map(rows.map((r) => [r.t, r]));
+  const end = Math.floor(now.getTime() / BUCKET_MS) * BUCKET_MS;
+  for (let t = Math.floor((now.getTime() - minutes * 60_000) / BUCKET_MS) * BUCKET_MS; t <= end; t += BUCKET_MS) {
+    const iso = new Date(t).toISOString();
+    if (!byT.has(iso)) byT.set(iso, { t: iso, requests: 0, errors: 0, p95Ms: 0 });
+  }
+  return [...byT.values()].sort((a, b) => a.t.localeCompare(b.t));
+}
+
 /** Weighted by _sample_interval so sampled data points still count fully. */
 const REQUESTS = 'SUM(_sample_interval)';
 const ERRORS = 'SUM(IF(double2 >= 500, _sample_interval, 0))';
@@ -74,10 +91,10 @@ export async function queryErrorRate(env: AeEnv): Promise<ErrorRate | null> {
 }
 
 /**
- * Last `minutes` minutes: per-5-minute buckets of requests / 5xx / p95 latency, and funnel event counts.
+ * Last `minutes` minutes: per-5-minute buckets of requests / 5xx / p95 latency (empty ones zero-filled), and funnel event counts.
  * Two fetches in parallel; either failing → { available: false }.
  */
-export async function queryTrends(env: AeEnv, minutes: number): Promise<Trends> {
+export async function queryTrends(env: AeEnv, minutes: number, now: Date = new Date()): Promise<Trends> {
   if (!aeConfigured(env) || !Number.isInteger(minutes)) return { available: false };
   const ds = env.AE_DATASET;
   const since = `timestamp > NOW() - INTERVAL '${minutes}' MINUTE`;
@@ -105,7 +122,7 @@ export async function queryTrends(env: AeEnv, minutes: number): Promise<Trends> 
   return {
     available: true,
     minutes,
-    buckets: buckets.map((r) => ({ t: isoTime(r.t), requests: num(r.requests), errors: num(r.errors), p95Ms: num(r.p95Ms) })),
+    buckets: zeroFill(buckets.map((r) => ({ t: isoTime(r.t), requests: num(r.requests), errors: num(r.errors), p95Ms: num(r.p95Ms) })), minutes, now),
     funnel: f,
   };
 }

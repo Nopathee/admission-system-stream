@@ -65,18 +65,34 @@ describe('checkAlerts', () => {
     expect(await inbox()).toHaveLength(1);
   });
 
-  it('still firing 15 min after the open alert → re-alerts once; condition clears → every open ERROR_RATE resolved', async () => {
+  it('still firing 15 min after the open alert → re-alerts once and resolves the older open row (one open per kind); clears → resolved', async () => {
     await checkAlerts(base, min(0), { ...quiet, errorRate: rate(5, 40) });
     const later = await checkAlerts(base, min(15), { ...quiet, errorRate: rate(5, 40) });
     expect(later.opened).toEqual(['ERROR_RATE']);
     expect(await inbox()).toHaveLength(2);
+    let rows = await alerts();
+    expect(rows.map((r) => [r.created_at, r.resolved_at])).toEqual([
+      [min(0).toISOString(), min(15).toISOString()],
+      [min(15).toISOString(), null],
+    ]);
 
-    const cleared = await checkAlerts(base, min(20), quiet);
+    // Persisting for an hour: never more than one open ERROR_RATE row; one email per 15 minutes.
+    for (let m = 20; m <= 60; m += 5) await checkAlerts(base, min(m), { ...quiet, errorRate: rate(5, 40) });
+    rows = await alerts();
+    expect(rows.filter((r) => r.resolved_at === null)).toHaveLength(1);
+    expect(await inbox()).toHaveLength(5); // 0, 15, 30, 45, 60
+
+    const cleared = await checkAlerts(base, min(65), quiet);
     expect(cleared.resolved).toEqual(['ERROR_RATE']);
-    const rows = await alerts();
-    expect(rows).toHaveLength(2);
-    for (const row of rows) expect(row.resolved_at).toBe(min(20).toISOString());
-    expect(await inbox()).toHaveLength(2); // no email on resolve
+    expect((await alerts()).filter((r) => r.resolved_at === null)).toHaveLength(0);
+    expect(await inbox()).toHaveLength(5); // no email on resolve
+  });
+
+  it('a dead letter written just after the scheduled time counts once: one DEAD_LETTERS alert and one email in total', async () => {
+    await deadLetter(new Date(min(0).getTime() + 2000));
+    for (const m of [0, 5, 10, 15, 20]) await checkAlerts(base, min(m), quiet);
+    expect((await alerts()).filter((a) => a.kind === 'DEAD_LETTERS')).toHaveLength(1);
+    expect(await inbox()).toHaveLength(1);
   });
 
   it('trend query unavailable (null) → error-rate check skipped: nothing opened, open ERROR_RATE left as is', async () => {

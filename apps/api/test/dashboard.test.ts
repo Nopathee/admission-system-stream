@@ -81,9 +81,14 @@ describe('GET /api/admin/dashboard/live', () => {
 });
 
 describe('GET /api/admin/dashboard/trends', () => {
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
 
-  it('AE response → per-5-min buckets and funnel counts (bearer CF_AE_TOKEN, account URL)', async () => {
+  it('AE response → per-5-min buckets (empty ones zero-filled) and funnel counts (bearer CF_AE_TOKEN, account URL)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-20T10:07:00.000Z'));
     const seen: { url: string; auth: string | null; sql: string }[] = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const req = new Request(input as RequestInfo, init);
@@ -102,13 +107,15 @@ describe('GET /api/admin/dashboard/trends', () => {
       return Response.json({ meta: [], data: [{ event: 'otp_requested', n: '12' }, { event: 'payment_paid', n: 3 }], rows: 2 });
     });
 
-    const res = await staffFetch(aeEnv, REVIEWER, 'GET', '/api/admin/dashboard/trends?minutes=60');
+    const res = await staffFetch(aeEnv, REVIEWER, 'GET', '/api/admin/dashboard/trends?minutes=15');
     expect(res.status).toBe(200);
     const body = (await res.json()) as Json;
     expect(body).toEqual({
       available: true,
-      minutes: 60,
+      minutes: 15,
       buckets: [
+        { t: '2026-12-20T09:50:00.000Z', requests: 0, errors: 0, p95Ms: 0 },
+        { t: '2026-12-20T09:55:00.000Z', requests: 0, errors: 0, p95Ms: 0 },
         { t: '2026-12-20T10:00:00.000Z', requests: 40, errors: 2, p95Ms: 120.5 },
         { t: '2026-12-20T10:05:00.000Z', requests: 10, errors: 0, p95Ms: 80 },
       ],
@@ -119,7 +126,7 @@ describe('GET /api/admin/dashboard/trends', () => {
       expect(s.url).toBe('https://api.cloudflare.com/client/v4/accounts/acct-test/analytics_engine/sql');
       expect(s.auth).toBe('Bearer test-ae-token');
       expect(s.sql).toContain('admission_metrics_test');
-      expect(s.sql).toContain("INTERVAL '60' MINUTE");
+      expect(s.sql).toContain("INTERVAL '15' MINUTE");
     }
   });
 
