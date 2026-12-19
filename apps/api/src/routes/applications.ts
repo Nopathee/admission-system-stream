@@ -8,6 +8,7 @@ import { applications, documents, programs, rounds } from '../db/schema';
 import { ApiError } from '../lib/errors';
 import { readJson } from '../lib/body';
 import { encryptPII, randomCode } from '../lib/crypto';
+import { uniqueViolationColumns } from '../lib/db-errors';
 import { applicantAuth } from '../middleware/applicant-auth';
 import {
   applicationView, applyTransition, assertNationalIdFree, currentRound, nationalIdHash, ownedApplication,
@@ -22,10 +23,6 @@ const patchSchema = applicationInputSchema.partial();
 async function assertProgramActive(db: D1Database, programId: string): Promise<void> {
   const [p] = await drizzle(db).select({ active: programs.active }).from(programs).where(eq(programs.id, programId)).limit(1);
   if (!p || !p.active) throw new ApiError(400, 'INVALID_PROGRAM');
-}
-
-function isUniqueViolation(e: unknown): boolean {
-  return e instanceof Error && /UNIQUE|constraint/i.test(`${e.message} ${(e.cause as Error | undefined)?.message ?? ''}`);
 }
 
 applicationRoutes.post('/applications', async (c) => {
@@ -46,29 +43,33 @@ applicationRoutes.post('/applications', async (c) => {
   await assertNationalIdFree(c.env, round.id, hash);
 
   const id = crypto.randomUUID();
-  try {
-    await db.insert(applications).values({
-      id,
-      code: randomCode('APP', 8),
-      roundId: round.id,
-      applicantId: applicant.id,
-      programId: input.programId,
-      status: 'DRAFT',
-      firstName: input.firstName,
-      lastName: input.lastName,
-      nationalIdEnc: await encryptPII(c.env, input.nationalId),
-      nationalIdHash: hash,
-      phone: input.phone,
-      updatedAt: new Date().toISOString(),
-    });
-  } catch (e) {
-    // Lost a race against the unique indexes.
-    if (isUniqueViolation(e)) {
-      const [again] = await db.select({ id: applications.id }).from(applications)
-        .where(and(eq(applications.roundId, round.id), eq(applications.applicantId, applicant.id))).limit(1);
-      throw new ApiError(409, again ? 'ALREADY_APPLIED' : 'DUPLICATE_NATIONAL_ID');
+  const nationalIdEnc = await encryptPII(c.env, input.nationalId);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await db.insert(applications).values({
+        id,
+        code: randomCode('APP', 8),
+        roundId: round.id,
+        applicantId: applicant.id,
+        programId: input.programId,
+        status: 'DRAFT',
+        firstName: input.firstName,
+        lastName: input.lastName,
+        nationalIdEnc,
+        nationalIdHash: hash,
+        phone: input.phone,
+        updatedAt: new Date().toISOString(),
+      });
+      break;
+    } catch (e) {
+      // Lost a race against a unique index: map by the specific column set.
+      const cols = uniqueViolationColumns(e);
+      if (cols === null) throw e;
+      if (cols.includes('national_id_hash')) throw new ApiError(409, 'DUPLICATE_NATIONAL_ID');
+      if (cols.includes('applicant_id')) throw new ApiError(409, 'ALREADY_APPLIED');
+      if (cols.includes('applications.code') && attempt < 3) continue; // code collision: retry with a fresh code
+      throw e;
     }
-    throw e;
   }
   const row = await ownedApplication(c.env, id, applicant.id);
   return c.json(await applicationView(c.env, row), 201);
@@ -115,7 +116,7 @@ applicationRoutes.patch('/applications/:id', async (c) => {
       .returning({ id: applications.id });
     if (res.length === 0) throw new ApiError(409, 'NOT_EDITABLE');
   } catch (e) {
-    if (isUniqueViolation(e)) throw new ApiError(409, 'DUPLICATE_NATIONAL_ID');
+    if (uniqueViolationColumns(e)?.includes('national_id_hash')) throw new ApiError(409, 'DUPLICATE_NATIONAL_ID');
     throw e;
   }
   return c.json(await applicationView(c.env, await ownedApplication(c.env, row.id, applicant.id)));

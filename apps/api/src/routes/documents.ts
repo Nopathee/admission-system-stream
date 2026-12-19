@@ -47,11 +47,15 @@ documentRoutes.put('/applications/:id/documents/:kind', async (c) => {
   const reader = body.getReader();
   const head: Uint8Array[] = [];
   let headLen = 0;
-  while (headLen < SNIFF_BYTES) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    head.push(value);
-    headLen += value.length;
+  try {
+    while (headLen < SNIFF_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      head.push(value);
+      headLen += value.length;
+    }
+  } catch {
+    throw new ApiError(400, 'UPLOAD_FAILED');
   }
   const first = new Uint8Array(headLen);
   let off = 0;
@@ -70,16 +74,25 @@ documentRoutes.put('/applications/:id/documents/:kind', async (c) => {
   const pump = (async () => {
     const w = fixed.writable.getWriter();
     w.closed.catch(() => {}); // the failure is reported via `pump`; avoid an unhandled rejection
+    let sent = 0;
     try {
-      for (const h of head) await w.write(h);
+      const forward = async (chunk: Uint8Array) => {
+        sent += chunk.length;
+        // Never hand R2 more bytes than declared: fail here instead of inside the runtime's stream plumbing.
+        if (sent > length) throw new Error('body longer than Content-Length');
+        await w.write(chunk);
+      };
+      for (const h of head) await forward(h);
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        await w.write(value);
+        await forward(value);
       }
+      if (sent !== length) throw new Error('body shorter than Content-Length');
       await w.close();
     } catch (e) {
       await w.abort(e).catch(() => {});
+      await reader.cancel().catch(() => {});
       throw e;
     }
   })();
@@ -89,23 +102,33 @@ documentRoutes.put('/applications/:id/documents/:kind', async (c) => {
     pump,
   ]);
   if (put.status === 'rejected' || pumped.status === 'rejected') {
+    await reader.cancel().catch(() => {});
     await c.env.FILES.delete(key).catch(() => {});
     throw new ApiError(400, 'UPLOAD_FAILED');
   }
 
-  const db = drizzle(c.env.DB);
-  const [old] = await db
-    .select({ r2Key: documents.r2Key })
-    .from(documents)
-    .where(and(eq(documents.applicationId, row.id), eq(documents.kind, kind)))
-    .limit(1);
-  await c.env.DB.prepare(
-    `INSERT INTO documents (id, application_id, kind, r2_key, mime, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT (application_id, kind) DO UPDATE SET r2_key = excluded.r2_key, mime = excluded.mime, size = excluded.size, created_at = excluded.created_at`,
-  )
-    .bind(crypto.randomUUID(), row.id, kind, key, mime, length, new Date().toISOString())
-    .run();
-  if (old) await c.env.FILES.delete(old.r2Key).catch(() => {});
+  // The status guard lives in the statement itself (a submit may have landed while the body streamed), and the
+  // previous key is read in the same atomic batch so concurrent replacements can't lose track of an object.
+  let oldKey: string | undefined;
+  try {
+    const [prev, up] = await c.env.DB.batch<{ r2_key: string }>([
+      c.env.DB.prepare('SELECT r2_key FROM documents WHERE application_id = ? AND kind = ?').bind(row.id, kind),
+      c.env.DB.prepare(
+        `INSERT INTO documents (id, application_id, kind, r2_key, mime, size, created_at)
+         SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM applications WHERE id = ? AND status IN ('DRAFT', 'RETURNED'))
+         ON CONFLICT (application_id, kind) DO UPDATE SET r2_key = excluded.r2_key, mime = excluded.mime, size = excluded.size, created_at = excluded.created_at`,
+      ).bind(crypto.randomUUID(), row.id, kind, key, mime, length, new Date().toISOString(), row.id),
+    ]);
+    if (!up || up.meta.changes === 0) {
+      await c.env.FILES.delete(key).catch(() => {});
+      throw new ApiError(409, 'NOT_EDITABLE');
+    }
+    oldKey = prev?.results[0]?.r2_key;
+  } catch (e) {
+    if (!(e instanceof ApiError)) await c.env.FILES.delete(key).catch(() => {});
+    throw e;
+  }
+  if (oldKey) await c.env.FILES.delete(oldKey).catch(() => {});
   await writeAudit(c.env.DB, {
     actor: { kind: 'applicant', applicantId: applicant.id },
     action: 'DOCUMENT_UPLOADED',

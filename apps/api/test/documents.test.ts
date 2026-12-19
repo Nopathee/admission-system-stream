@@ -30,9 +30,14 @@ async function mkApp(e: Env, cookie: string): Promise<string> {
   return ((await res.json()) as Json).id;
 }
 
-function put(e: Env, cookie: string, id: string, kind: string, body: Uint8Array, opts: { type?: string; length?: string | null } = {}) {
+function put(e: Env, cookie: string, id: string, kind: string, body: Uint8Array, opts: { type?: string; length?: string | null; stream?: boolean } = {}) {
   const headers: Record<string, string> = { cookie, origin: WEB, 'content-type': opts.type ?? 'application/octet-stream' };
   if (opts.length !== null) headers['content-length'] = opts.length ?? String(body.length);
+  if (opts.stream) {
+    const stream = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(body); c.close(); } });
+    // @ts-expect-error duplex is required for stream bodies
+    return fetchApp(e, `/api/applications/${id}/documents/${kind}`, { method: 'PUT', headers, body: stream, duplex: 'half' });
+  }
   return fetchApp(e, `/api/applications/${id}/documents/${kind}`, { method: 'PUT', headers, body });
 }
 
@@ -114,15 +119,63 @@ describe('documents', () => {
     expect((await env.FILES.list()).objects).toHaveLength(0);
   });
 
-  it('body shorter/longer than declared Content-Length is rejected and leaves no document', async () => {
+  it('body longer or shorter than declared Content-Length is rejected and leaves no document or object', async () => {
     const { env: e, sent } = captureEnv();
     const { cookie } = await loginAs(e, sent);
     const id = await mkApp(e, cookie);
-    const res = await put(e, cookie, id, 'TRANSCRIPT', PDF, { length: String(PDF.length - 5) });
-    expect(res.status).toBeGreaterThanOrEqual(400);
+    for (const delta of [-5, 5]) {
+      const res = await put(e, cookie, id, 'TRANSCRIPT', PDF, { length: String(PDF.length + delta), stream: true });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as Json).error.code).toBe('UPLOAD_FAILED');
+    }
     expect((await env.FILES.list()).objects).toHaveLength(0);
     const n = await env.DB.prepare('SELECT COUNT(*) AS n FROM documents').first<Json>();
     expect(n!.n).toBe(0);
+  });
+
+  it('body that errors while sniffing → 400 UPLOAD_FAILED (not 500), no object', async () => {
+    const { env: e, sent } = captureEnv();
+    const { cookie } = await loginAs(e, sent);
+    const id = await mkApp(e, cookie);
+    const body = new ReadableStream<Uint8Array>({ pull(c) { c.error(new Error('boom')); } });
+    const res = await fetchApp(e, `/api/applications/${id}/documents/TRANSCRIPT`, {
+      method: 'PUT', headers: { cookie, origin: WEB, 'content-length': '100' }, body,
+      // @ts-expect-error duplex is required for stream bodies
+      duplex: 'half',
+    });
+    expect(res.status).toBe(400);
+    expect((await env.FILES.list()).objects).toHaveLength(0);
+  });
+
+  it('application submitted while the body is streaming → 409 NOT_EDITABLE, no new object, old doc untouched', async () => {
+    const { env: e, sent } = captureEnv();
+    const { cookie } = await loginAs(e, sent);
+    const id = await mkApp(e, cookie);
+    expect((await put(e, cookie, id, 'TRANSCRIPT', PDF)).status).toBe(200);
+    const before = (await env.FILES.list()).objects.map((o) => o.key);
+    const rest = new Uint8Array([9, 9, 9, 9]);
+    let step = 0;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(c) {
+        if (step++ === 0) return c.enqueue(PDF);
+        // The status flips after the head was sniffed, before the DB upsert.
+        await env.DB.prepare(`UPDATE applications SET status='PENDING_PAYMENT' WHERE id=?`).bind(id).run();
+        c.enqueue(rest);
+        c.close();
+      },
+    });
+    const res = await fetchApp(e, `/api/applications/${id}/documents/TRANSCRIPT`, {
+      method: 'PUT',
+      headers: { cookie, origin: WEB, 'content-length': String(PDF.length + rest.length) },
+      body,
+      // @ts-expect-error duplex is required for stream bodies
+      duplex: 'half',
+    });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as Json).error.code).toBe('NOT_EDITABLE');
+    expect((await env.FILES.list()).objects.map((o) => o.key)).toEqual(before);
+    const d = await env.DB.prepare('SELECT r2_key FROM documents WHERE application_id=?').bind(id).first<Json>();
+    expect(d!.r2_key).toBe(before[0]);
   });
 
   it("another applicant's application → 404; after submit → 409 NOT_EDITABLE", async () => {

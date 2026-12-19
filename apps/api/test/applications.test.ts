@@ -201,4 +201,46 @@ describe('applications', () => {
     const res = await postJson(e, '/api/applications', input(), { cookie: a.cookie, origin: null });
     expect(res.status).toBe(403);
   });
+
+  it('concurrent creates with the same national id → one 201, one 409 DUPLICATE_NATIONAL_ID', async () => {
+    const { env: e, sent } = captureEnv();
+    const a = await loginAs(e, sent);
+    const b = await loginAs(e, sent);
+    const rs = await Promise.all([
+      req(e, a.cookie, 'POST', '/api/applications', input()),
+      req(e, b.cookie, 'POST', '/api/applications', input()),
+    ]);
+    expect(rs.map((r) => r.status).sort()).toEqual([201, 409]);
+    const lost = rs.find((r) => r.status === 409)!;
+    expect(((await lost.json()) as Json).error.code).toBe('DUPLICATE_NATIONAL_ID');
+  });
+
+  it('concurrent creates by the same applicant → one 201, one 409 ALREADY_APPLIED', async () => {
+    const { env: e, sent } = captureEnv();
+    const a = await loginAs(e, sent);
+    const rs = await Promise.all([
+      req(e, a.cookie, 'POST', '/api/applications', input()),
+      req(e, a.cookie, 'POST', '/api/applications', input({ nationalId: VALID_ID_B })),
+    ]);
+    expect(rs.map((r) => r.status).sort()).toEqual([201, 409]);
+    const lost = rs.find((r) => r.status === 409)!;
+    expect(((await lost.json()) as Json).error.code).toBe('ALREADY_APPLIED');
+  });
+
+  it('uniqueViolationColumns classifies real D1 errors by column and ignores other constraint failures', async () => {
+    const { uniqueViolationColumns } = await import('../src/lib/db-errors');
+    const ins = (id: string, code: string, applicant: string, hash: string) =>
+      env.DB.prepare(
+        `INSERT INTO applications (id,code,round_id,applicant_id,program_id,status,national_id_hash,updated_at) VALUES (?,?,'r1',?,'prog-cs','DRAFT',?,'x')`,
+      ).bind(id, code, applicant, hash).run();
+    await ins('x1', 'APPAAAAAAAA', 'ap1', 'h1');
+    const catchErr = async (p: Promise<unknown>) => p.then(() => null, (e: unknown) => e);
+    expect(uniqueViolationColumns(await catchErr(ins('x2', 'APPBBBBBBBB', 'ap2', 'h1')))).toContain('national_id_hash');
+    expect(uniqueViolationColumns(await catchErr(ins('x3', 'APPCCCCCCCC', 'ap1', 'h3')))).toContain('applicant_id');
+    expect(uniqueViolationColumns(await catchErr(ins('x4', 'APPAAAAAAAA', 'ap4', 'h4')))).toContain('applications.code');
+    const notNull = await catchErr(env.DB.prepare(`INSERT INTO applications (id) VALUES ('x5')`).run());
+    expect(notNull).toBeTruthy();
+    expect(uniqueViolationColumns(notNull)).toBeNull();
+    expect(uniqueViolationColumns(new Error('boom'))).toBeNull();
+  });
 });

@@ -5,7 +5,7 @@ import type { Actor, ApplicationEvent, ApplicationStatus } from '@adm/shared';
 import type { Env } from '../env';
 import { applications, documents, payments, programs, reviews, rounds } from '../db/schema';
 import { ApiError } from '../lib/errors';
-import { writeAudit } from '../lib/audit';
+import { actorLabel } from '../lib/audit';
 import { decryptPII, hmacHex } from '../lib/crypto';
 
 export type ApplicationRow = typeof applications.$inferSelect;
@@ -49,21 +49,28 @@ export async function applyTransition(
   const safePatch = { ...patch };
   delete safePatch.id;
   delete safePatch.status;
-  const updated = await db
+  const now = new Date().toISOString();
+  const q = db
     .update(applications)
-    .set({ ...safePatch, status: to, updatedAt: new Date().toISOString() })
+    .set({ ...safePatch, status: to, updatedAt: now })
     .where(and(eq(applications.id, appId), eq(applications.status, row.status)))
-    .returning();
-  if (updated.length === 0) throw new ApiError(409, 'CONFLICT');
-  await writeAudit(env.DB, {
-    actor,
-    action: event,
-    entity: 'application',
-    entityId: appId,
-    before: { status: row.status },
-    after: { status: to },
-  });
-  return updated[0]!;
+    .returning({ id: applications.id })
+    .toSQL();
+  // One atomic batch: the audit row is inserted only if the guarded UPDATE changed a row (changes() > 0),
+  // so a transition is never persisted without its audit row (nor audited without being persisted).
+  const [upd] = await env.DB.batch([
+    env.DB.prepare(q.sql).bind(...q.params),
+    env.DB.prepare(
+      `INSERT INTO audit_logs (id, actor, action, entity, entity_id, before, after, created_at)
+       SELECT ?, ?, ?, 'application', ?, ?, ?, ? WHERE changes() > 0`,
+    ).bind(
+      crypto.randomUUID(), actorLabel(actor), event, appId,
+      JSON.stringify({ status: row.status }), JSON.stringify({ status: to }), now,
+    ),
+  ]);
+  if (!upd || upd.results.length === 0) throw new ApiError(409, 'CONFLICT');
+  const [updated] = await db.select().from(applications).where(eq(applications.id, appId)).limit(1);
+  return updated!;
 }
 
 export function nationalIdHash(env: Pick<Env, 'HASH_PEPPER'>, nationalId: string): Promise<string> {
