@@ -40,6 +40,22 @@ describe('charges API', () => {
     expect((await req('/charges/MBX')).status).toBe(401);
   });
 
+  it('HEAD/other methods without bearer → 401', async () => {
+    expect((await req('/charges/MBX', { method: 'HEAD' })).status).toBe(401);
+    expect((await req('/charges', { method: 'HEAD' })).status).toBe(401);
+    expect((await req('/charges/MBX', { method: 'DELETE' })).status).toBe(401);
+  });
+
+  it('missing/empty API_KEY → 401, never 500', async () => {
+    for (const key of [undefined, '']) {
+      const e = { ...env, API_KEY: key } as unknown as Env;
+      for (const auth of ['Bearer ', 'Bearer x', '']) {
+        const res = await req('/charges/MBX', { headers: { Authorization: auth } }, e);
+        expect(res.status).toBe(401);
+      }
+    }
+  });
+
   it('creates a charge whose QR parses back to ref2/amount', async () => {
     const { res, body } = await createCharge(env, 123456);
     expect(res.status).toBe(201);
@@ -99,6 +115,17 @@ describe('pay + webhooks', () => {
     expect((await uiPost(`/charges/${body.providerRef}/pay`, { outcome: 'success' }, e, 'https://evil.test')).status).toBe(403);
     expect((await uiPost(`/charges/${body.providerRef}/pay`, { outcome: 'success' }, e, null)).status).toBe(403);
     expect(sent).toHaveLength(0);
+  });
+
+  it('concurrent pay: exactly one wins, one webhook job', async () => {
+    const { e, sent } = makeEnv();
+    const { body } = await createCharge(e);
+    const rs = await Promise.all([
+      uiPost(`/charges/${body.providerRef}/pay`, { outcome: 'success' }, e),
+      uiPost(`/charges/${body.providerRef}/pay`, { outcome: 'success' }, e),
+    ]);
+    expect(rs.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect(sent).toHaveLength(1);
   });
 
   it('replay same reuses eventId; bad-signature flag set; replay before pay → 409', async () => {
@@ -171,6 +198,14 @@ describe('queue consumer', () => {
     await worker.queue(b, env);
     expect(msg.retry).toHaveBeenCalledWith({ delaySeconds: 20 });
     expect(msg.ack).not.toHaveBeenCalled();
+  });
+
+  it('4xx (e.g. bad-signature rejected) → ack, no retry', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('no', { status: 401 }));
+    const { msg, b } = batch({ event, badSignature: true });
+    await worker.queue(b, env);
+    expect(msg.ack).toHaveBeenCalled();
+    expect(msg.retry).not.toHaveBeenCalled();
   });
 
   it('network error → retry', async () => {

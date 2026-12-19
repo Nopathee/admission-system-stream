@@ -16,23 +16,30 @@ function randomAlnum(len: number): string {
   return out;
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
+const enc = new TextEncoder();
+async function digest(v: string): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(v)));
+}
+/** Compares fixed-length SHA-256 digests so neither length nor content leaks via timing. */
+async function secretMatches(given: string, expected: string | undefined): Promise<boolean> {
+  if (!expected) return false;
+  const [x, y] = await Promise.all([digest(given), digest(expected)]);
   let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  for (let i = 0; i < x.length; i++) diff |= x[i]! ^ y[i]!;
   return diff === 0;
 }
 
 const err = (message: string) => ({ error: message });
 
 // ---- /charges API (bearer required) ----
-app.use('/charges', async (c, next) => (c.req.method === 'POST' ? bearer(c, next) : next()));
-app.use('/charges/:providerRef', async (c, next) => (c.req.method === 'GET' ? bearer(c, next) : next()));
+// Every method (incl. HEAD/OPTIONS) needs the bearer; /charges/:ref/pay|replay have extra path segments so don't match.
+app.use('/charges', bearer);
+app.use('/charges/:providerRef', bearer);
 
 async function bearer(c: { req: { header(n: string): string | undefined }; env: Env; json: (b: unknown, s: 401) => Response }, next: () => Promise<void>) {
   const h = c.req.header('Authorization') ?? '';
   const token = h.startsWith('Bearer ') ? h.slice(7) : '';
-  if (!token || !constantTimeEqual(token, c.env.API_KEY)) return c.json(err('unauthorized'), 401);
+  if (!(await secretMatches(token, c.env.API_KEY))) return c.json(err('unauthorized'), 401);
   await next();
 }
 
@@ -138,7 +145,7 @@ app.get('/pay', async (c) => {
 
 app.notFound((c) => c.json(err('not found'), 404));
 
-async function deliver(job: WebhookJob, env: Env): Promise<boolean> {
+async function deliver(job: WebhookJob, env: Env): Promise<'done' | 'retry'> {
   const body = JSON.stringify(job.event);
   const ts = Math.floor(Date.now() / 1000);
   const signature = await signWebhook(job.badSignature ? `${env.WEBHOOK_SECRET}-wrong` : env.WEBHOOK_SECRET, ts, body);
@@ -148,9 +155,10 @@ async function deliver(job: WebhookJob, env: Env): Promise<boolean> {
       headers: { 'Content-Type': 'application/json', 'X-Timestamp': String(ts), 'X-Signature': signature, 'X-Event-Id': job.event.eventId },
       body,
     });
-    return res.ok;
+    // 4xx is a deliberate rejection (e.g. bad signature): retrying cannot help.
+    return res.ok || (res.status >= 400 && res.status < 500) ? 'done' : 'retry';
   } catch {
-    return false;
+    return 'retry';
   }
 }
 
@@ -158,7 +166,7 @@ export default {
   fetch: app.fetch,
   async queue(batch: MessageBatch<WebhookJob>, env: Env): Promise<void> {
     for (const msg of batch.messages) {
-      if (await deliver(msg.body, env)) msg.ack();
+      if ((await deliver(msg.body, env)) === 'done') msg.ack();
       else msg.retry({ delaySeconds: 2 ** msg.attempts * 5 });
     }
   },
