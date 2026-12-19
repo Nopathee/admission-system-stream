@@ -78,10 +78,12 @@ export const payments = sqliteTable(
   paidAt: text('paid_at'),
   /** Set once the receipt email was enqueued; NULL on a PAID payment → cron re-sends. */
   receiptSentAt: text('receipt_sent_at'),
-  /** Last time the cron asked the gateway about this payment (throttles EXPIRED re-checks and cancel retries). */
+  /** Last time reconcile asked the gateway about this payment (throttles re-checks of EXPIRED ones). */
   lastCheckedAt: text('last_checked_at'),
   /** Set once the bank confirmed this charge is cancelled (an unused QR of an application paid by another payment). */
   cancelledAt: text('cancelled_at'),
+  /** Last time the cron retried cancelling this (unused sibling) charge; throttles those retries only. */
+  cancelAttemptedAt: text('cancel_attempted_at'),
   createdAt: text('created_at').notNull(),
 },
   // At most one PENDING payment per application: guards double-click / concurrent creates.

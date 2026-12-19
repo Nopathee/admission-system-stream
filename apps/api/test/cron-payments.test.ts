@@ -358,22 +358,67 @@ describe('payment cron', () => {
       expect(bank.cancelled).toHaveLength(1);
     });
 
-    it('NOT_CANCELLABLE leaves the sibling unchanged (status, cancelled_at) and it is not re-asked for 10 minutes', async () => {
+    const field = async (id: string, col: string) =>
+      (await q<Record<string, string | null>>(`SELECT ${col} AS v FROM payments WHERE id = ?`, id))!.v;
+
+    it('NOT_CANCELLABLE + bank SUCCEEDED (webhook lost), sibling expired within the hour → DUPLICATE + DUPLICATE_PAYMENT alert', async () => {
       const { appId } = await seedApp('UNDER_REVIEW');
       await seedPayment(appId, { status: 'PAID', paidAt: ago(5 * 60_000), expiresAt: ago(60_000) });
-      // expired long ago: outside the EXPIRED re-check window, so only the cancel sweep looks at it
-      const b = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(3 * 60 * 60_000) });
-      const bank = stubBank({}, { [b.providerRef]: 'NOT_CANCELLABLE' });
+      const b = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(20 * 60_000) });
+      const bank = stubBank({ [b.providerRef]: { status: 'SUCCEEDED', amountSatang: 123456 } }, { [b.providerRef]: 'NOT_CANCELLABLE' });
       const e = { ...(env as unknown as Env), MOCK_BANK: bank.fetcher };
       const r = await reconcilePayments(e, new Date());
-      expect(r.cancelled).toBe(0);
-      expect(r.errors).toBe(0);
-      expect(await status(b.id)).toBe('EXPIRED');
+      expect(r.calls).toBeLessThanOrEqual(PAYMENT_CRON_CALL_BUDGET - 1);
+      expect(await status(b.id)).toBe('DUPLICATE');
       expect(await cancelledAt(b.id)).toBeNull();
+      const alerts = await all<{ message: string }>("SELECT message FROM alerts WHERE kind = 'DUPLICATE_PAYMENT'");
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]!.message).toContain(`paymentRef=${b.ref}`);
+      // it left both queries: later runs neither cancel nor re-check it
+      await reconcilePayments(e, new Date(Date.now() + 11 * 60_000));
+      expect(bank.cancelled).toHaveLength(1);
+      expect(bank.gets).toHaveLength(1);
+    });
+
+    it('NOT_CANCELLABLE + bank FAILED → sibling FAILED and no longer retried', async () => {
+      const { appId } = await seedApp('UNDER_REVIEW');
+      await seedPayment(appId, { status: 'PAID', paidAt: ago(5 * 60_000), expiresAt: ago(60_000) });
+      const b = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(3 * 60 * 60_000) });
+      const bank = stubBank({ [b.providerRef]: { status: 'FAILED', amountSatang: 123456 } }, { [b.providerRef]: 'NOT_CANCELLABLE' });
+      const e = { ...(env as unknown as Env), MOCK_BANK: bank.fetcher };
+      const r = await reconcilePayments(e, new Date());
+      expect(r.errors).toBe(0);
+      expect(await status(b.id)).toBe('FAILED');
+      for (const m of [11, 30, 60]) await reconcilePayments(e, new Date(Date.now() + m * 60_000));
+      expect(bank.cancelled).toHaveLength(1);
+      expect(bank.gets).toHaveLength(1);
+    });
+
+    it('a cancel retry that failed is re-tried only after 10 minutes and never touches last_checked_at', async () => {
+      const { appId } = await seedApp('UNDER_REVIEW');
+      await seedPayment(appId, { status: 'PAID', paidAt: ago(5 * 60_000), expiresAt: ago(60_000) });
+      const b = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(3 * 60 * 60_000) });
+      const bank = stubBank({}, { [b.providerRef]: 'error' });
+      const e = { ...(env as unknown as Env), MOCK_BANK: bank.fetcher };
+      await reconcilePayments(e, new Date());
+      expect(await field(b.id, 'cancel_attempted_at')).toBeTruthy();
+      expect(await field(b.id, 'last_checked_at')).toBeNull();
       await reconcilePayments(e, new Date(Date.now() + 5 * 60_000));
       expect(bank.cancelled).toHaveLength(1);
       await reconcilePayments(e, new Date(Date.now() + 11 * 60_000));
       expect(bank.cancelled).toHaveLength(2);
+      expect(await cancelledAt(b.id)).toBeNull();
+    });
+
+    it('a sibling the retry pass touched is still re-checked by the EXPIRED reconcile in the same run', async () => {
+      const { appId } = await seedApp('UNDER_REVIEW');
+      await seedPayment(appId, { status: 'PAID', paidAt: ago(5 * 60_000), expiresAt: ago(60_000) });
+      const b = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(20 * 60_000) });
+      // cancel fails, bank says still PENDING: the EXPIRED re-check still asks (not starved by the retry stamp)
+      const bank = stubBank({ [b.providerRef]: { status: 'PENDING', amountSatang: 123456 } }, { [b.providerRef]: 'error' });
+      await reconcilePayments({ ...(env as unknown as Env), MOCK_BANK: bank.fetcher }, new Date());
+      expect(bank.cancelled).toEqual([b.providerRef]);
+      expect(bank.gets).toEqual([b.providerRef]);
     });
 
     it('a bank error on cancel is counted, logged and skipped (not thrown)', async () => {
@@ -423,11 +468,19 @@ describe('payment cron', () => {
 
     it('respects the call budget with many siblings and a reconcile backlog; the rest are cancelled on later runs', async () => {
       const charges: Record<string, { status: 'SUCCEEDED'; amountSatang: number }> = {};
+      const cancels: Record<string, 'NOT_CANCELLABLE'> = {};
       const siblings: string[] = [];
+      const paidAtBank: string[] = [];
       for (let i = 0; i < 8; i++) {
         const { appId } = await seedApp('UNDER_REVIEW');
         await seedPayment(appId, { status: 'PAID', paidAt: ago((20 - i) * 60_000) });
-        siblings.push((await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(3 * 60 * 60_000) })).id);
+        const sib = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(3 * 60 * 60_000) });
+        if (i % 3 === 1) {
+          // paid at the bank meanwhile (webhook lost): must end DUPLICATE, also within budget
+          cancels[sib.providerRef] = 'NOT_CANCELLABLE';
+          charges[sib.providerRef] = { status: 'SUCCEEDED', amountSatang: 123456 };
+          paidAtBank.push(sib.id);
+        } else siblings.push(sib.id);
       }
       for (let i = 0; i < 10; i++) {
         const { appId } = await seedApp();
@@ -435,18 +488,20 @@ describe('payment cron', () => {
         charges[p.providerRef] = { status: 'SUCCEEDED', amountSatang: 123456 };
       }
       const { env: base } = captureEnv();
-      const bank = stubBank(charges);
+      const bank = stubBank(charges, cancels);
       const e = { ...base, MOCK_BANK: bank.fetcher };
       const r1 = await reconcilePayments(e, new Date());
       expect(r1.calls).toBeLessThanOrEqual(PAYMENT_CRON_CALL_BUDGET - 1);
       expect(r1.cancelled).toBeGreaterThan(0);
-      expect(r1.cancelled).toBeLessThan(8);
+      expect(r1.cancelled).toBeLessThan(siblings.length);
       expect(r1.settled).toBeGreaterThan(0); // the sweep never starves reconcile
-      for (let i = 0; i < 6; i++) {
-        const r = await reconcilePayments(e, new Date());
+      // later runs 11 min apart: a sibling whose retry was throttled (no spare budget to settle) comes back
+      for (let i = 1; i <= 6; i++) {
+        const r = await reconcilePayments(e, new Date(Date.now() + i * 11 * 60_000));
         expect(r.calls).toBeLessThanOrEqual(PAYMENT_CRON_CALL_BUDGET - 1);
       }
       for (const id of siblings) expect(await cancelledAt(id)).toBeTruthy();
+      for (const id of paidAtBank) expect(await status(id)).toBe('DUPLICATE');
       expect((await q<{ n: number }>("SELECT COUNT(*) n FROM payments WHERE status = 'PENDING'"))!.n).toBe(0);
     });
   });

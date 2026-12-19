@@ -58,17 +58,23 @@ function log(msg: string, fields: Record<string, unknown>): void {
  * Accepted regardless of round phase — the money already moved.
  */
 export async function settlePayment(env: SettleEnv, ev: SettleInput): Promise<SettleOutcome> {
+  return (await settlePaymentDetailed(env, ev)).outcome;
+}
+
+/** As settlePayment; `replay` is true when the payment was already PAID before this call (nothing applied). */
+export async function settlePaymentDetailed(env: SettleEnv, ev: SettleInput): Promise<{ outcome: SettleOutcome; replay: boolean }> {
   // A lost race (another delivery changed the row between our read and write) is re-evaluated.
   for (let attempt = 0; attempt < 3; attempt++) {
     const r = await settleOnce(env, ev);
-    if (r !== 'RACE') return r;
+    if (r === 'PAID_REPLAY') return { outcome: 'PAID', replay: true };
+    if (r !== 'RACE') return { outcome: r, replay: false };
   }
   log('settle_race_unresolved', { paymentRef: ev.paymentRef });
   // Throw (→ 500): the webhook records no event, so the bank retries; reconcile logs and moves on.
   throw new Error('settle race unresolved');
 }
 
-async function settleOnce(env: SettleEnv, ev: SettleInput): Promise<SettleOutcome | 'RACE'> {
+async function settleOnce(env: SettleEnv, ev: SettleInput): Promise<SettleOutcome | 'RACE' | 'PAID_REPLAY'> {
   const db = env.DB;
   const now = new Date().toISOString();
   const source = 'source' in ev ? ev.source : 'webhook';
@@ -119,7 +125,7 @@ async function settleOnce(env: SettleEnv, ev: SettleInput): Promise<SettleOutcom
   }
 
   // charge.succeeded
-  if (pay.status === 'PAID') return 'PAID'; // already applied (replay)
+  if (pay.status === 'PAID') return 'PAID_REPLAY'; // already applied (replay)
   if (pay.status === 'DUPLICATE') return 'DUPLICATE'; // already flagged for refund (replay)
   if (!SETTLEABLE.includes(pay.status)) {
     // FAILED at the gateway earlier yet now succeeded: cannot happen with mock-bank (one terminal

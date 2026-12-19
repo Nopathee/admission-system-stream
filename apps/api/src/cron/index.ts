@@ -4,6 +4,7 @@ import { getGateway } from '../payments/gateway';
 import { CANCEL_CALLS_PER_SIBLING, cancelSibling, siblingsOfPaid } from '../services/cancel-siblings';
 import type { Sibling } from '../services/cancel-siblings';
 import { RECEIPT_CALLS, SETTLE_MAX_CALLS, sendReceipt, settlePayment } from '../services/settle';
+import type { SettleOutcome } from '../services/settle';
 
 export type CronJob = { name: string; run: (env: Env, now: Date) => Promise<unknown> };
 
@@ -70,8 +71,11 @@ export type ReconcileResult = {
  *    through the webhook's settlePayment (EXPIRED + bank FAILED → FAILED, so it drops out).
  *    Payments with an open AMOUNT_MISMATCH alert are skipped (staff must act).
  * 3. cancels at the bank unused sibling charges of applications paid by another payment (see
- *    cancel-siblings): first a retry pass (≤ 3, paid 2 min–24 h ago, each ≤ once per 10 min) right after
- *    the receipts, then inline for payments this run settled PAID, from whatever budget is left over.
+ *    cancel-siblings): first a retry pass (≤ 3, paid 2 min–24 h ago, each ≤ once per 10 min via
+ *    cancel_attempted_at) right after the receipts, then inline for payments this run settled PAID,
+ *    from whatever budget is left over. A sibling the bank refuses to cancel (NOT_CANCELLABLE: it was
+ *    paid or failed there) is settled right away from spare budget — DUPLICATE + refund alert, or
+ *    FAILED — so it leaves both the retry and the EXPIRED re-check.
  * A gateway/settle/cancel error for one payment is logged and skipped, never thrown.
  */
 export async function reconcilePayments(
@@ -104,6 +108,23 @@ export async function reconcilePayments(
   }
 
   const gw = getGateway(env);
+  /** Asks the bank about one payment and settles a finished charge; null if still open. Counts its calls. */
+  const checkAndSettle = async (p: Candidate): Promise<SettleOutcome | null> => {
+    out.calls++;
+    const charge = await gw.getCharge(p.provider_ref);
+    // CANCELLED: we cancelled it (cancelled_at stamp lost); nothing to settle.
+    if (charge.status === 'PENDING' || charge.status === 'CANCELLED') return null;
+    out.calls += SETTLE_MAX_CALLS;
+    const outcome = await settlePayment(env, {
+      source: 'reconcile',
+      type: charge.status === 'SUCCEEDED' ? 'charge.succeeded' : 'charge.failed',
+      paymentRef: p.ref,
+      providerRef: p.provider_ref,
+      amountSatang: charge.amountSatang,
+    });
+    if (outcome === 'PAID' || outcome === 'FAILED' || outcome === 'DUPLICATE') out.settled++;
+    return outcome;
+  };
   const cancelAll = async (siblings: Sibling[]) => {
     for (const s of siblings) {
       out.calls += CANCEL_CALLS_PER_SIBLING;
@@ -123,7 +144,7 @@ export async function reconcilePayments(
        JOIN payments s ON s.application_id = p.application_id AND s.id != p.id
          AND s.status IN ('PENDING','EXPIRED') AND s.provider_ref IS NOT NULL AND s.cancelled_at IS NULL
        WHERE p.status = 'PAID' AND p.paid_at > ? AND p.paid_at <= ?
-         AND (s.last_checked_at IS NULL OR s.last_checked_at <= ?)
+         AND (s.cancel_attempted_at IS NULL OR s.cancel_attempted_at <= ?)
        ORDER BY p.paid_at ASC, s.created_at ASC LIMIT ?`,
     )
       .bind(
@@ -134,12 +155,30 @@ export async function reconcilePayments(
       )
       .all<Sibling>();
     if (retry.length > 0) {
-      // Stamp before asking: a refusal (NOT_CANCELLABLE) or bank error waits 10 minutes, not one.
+      // Stamp before asking: a bank error waits 10 minutes, not one. Own column: never delays the
+      // EXPIRED re-check (last_checked_at).
       out.calls++;
-      await env.DB.prepare(`UPDATE payments SET last_checked_at = ? WHERE id IN (${retry.map(() => '?').join(',')})`)
+      await env.DB.prepare(`UPDATE payments SET cancel_attempted_at = ? WHERE id IN (${retry.map(() => '?').join(',')})`)
         .bind(now.toISOString(), ...retry.map((r) => r.id))
         .run();
-      await cancelAll(retry);
+      for (const [j, s] of retry.entries()) {
+        out.calls += CANCEL_CALLS_PER_SIBLING;
+        const r = await cancelSibling(env.DB, gw, s, now);
+        if (r === 'CANCELLED') out.cancelled++;
+        else if (r === 'ERROR') out.errors++;
+        else {
+          // NOT_CANCELLABLE: paid or failed at the bank (its webhook may be lost). Settle it now from spare
+          // budget (remaining siblings and reconcile's minimum stay reserved); otherwise a later run does.
+          const spare = left() - (retry.length - j - 1) * CANCEL_CALLS_PER_SIBLING - RECONCILE_MIN_RESERVE;
+          if (spare < RECONCILE_CALLS_PER_PAYMENT) continue;
+          try {
+            await checkAndSettle(s);
+          } catch (err) {
+            out.errors++;
+            console.error(JSON.stringify({ level: 'error', msg: 'reconcile_failed', paymentId: s.id, errorName: (err as Error).name }));
+          }
+        }
+      }
     }
   }
 
@@ -216,19 +255,7 @@ export async function reconcilePayments(
   for (const [i, p] of rows.entries()) {
     out.checked++;
     try {
-      out.calls++;
-      const charge = await gw.getCharge(p.provider_ref);
-      // CANCELLED: we cancelled it (cancelled_at stamp lost); nothing to settle.
-      if (charge.status === 'PENDING' || charge.status === 'CANCELLED') continue;
-      out.calls += SETTLE_MAX_CALLS;
-      const outcome = await settlePayment(env, {
-        source: 'reconcile',
-        type: charge.status === 'SUCCEEDED' ? 'charge.succeeded' : 'charge.failed',
-        paymentRef: p.ref,
-        providerRef: p.provider_ref,
-        amountSatang: charge.amountSatang,
-      });
-      if (outcome === 'PAID' || outcome === 'FAILED' || outcome === 'DUPLICATE') out.settled++;
+      const outcome = await checkAndSettle(p);
       if (outcome === 'PAID') {
         // Cancel its unused siblings now, from slack only: the rows still to check keep their worst case.
         const slack = left() - (rows.length - i - 1) * RECONCILE_CALLS_PER_PAYMENT;

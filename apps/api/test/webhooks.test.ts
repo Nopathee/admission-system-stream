@@ -325,6 +325,33 @@ describe('cancel unused QR charges once the application is paid', () => {
     expect(sent).toHaveLength(1);
   });
 
+  it('a replayed success (event row lost) does not call the bank again, even for a sibling still uncancelled', async () => {
+    const { env: base } = captureEnv();
+    const { appId } = await seedApp();
+    const a = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(60_000) });
+    const b = await seedPayment(appId);
+    const bank = stubBank({}, { [b.providerRef]: 'error' });
+    const e = { ...base, MOCK_BANK: bank.fetcher };
+    const ev = event(a);
+    await sendHook(e, ev);
+    expect(bank.cancelled).toHaveLength(1);
+    await env.DB.prepare('DELETE FROM webhook_events').run();
+    expect(((await (await sendHook(e, ev)).json()) as Json).outcome).toBe('PAID');
+    expect(bank.cancelled).toHaveLength(1); // the cron retries it
+    expect(await cancelledAt(b.id)).toBeNull();
+  });
+
+  it('the webhook cancels at most 5 siblings (oldest first); the cron does the rest', async () => {
+    const { env: base } = captureEnv();
+    const { appId } = await seedApp();
+    const sibs = [];
+    for (let i = 0; i < 7; i++) sibs.push(await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(60_000), createdAt: ago((60 - i) * 60_000) }));
+    const a = await seedPayment(appId);
+    const bank = stubBank();
+    await sendHook({ ...base, MOCK_BANK: bank.fetcher }, event(a));
+    expect(bank.cancelled).toEqual(sibs.slice(0, 5).map((s) => s.providerRef));
+  });
+
   it('no siblings → no bank call', async () => {
     const { env: base } = captureEnv();
     const { appId } = await seedApp();

@@ -4,7 +4,7 @@ import { ApiError } from '../lib/errors';
 import { metric } from '../lib/metrics';
 import { getGateway } from '../payments/gateway';
 import { cancelSiblingCharges } from '../services/cancel-siblings';
-import { settlePayment } from '../services/settle';
+import { settlePaymentDetailed } from '../services/settle';
 
 export const webhookRoutes = new Hono<AppEnv>();
 
@@ -31,10 +31,11 @@ webhookRoutes.post('/webhooks/mock-bank', async (c) => {
   const seen = await c.env.DB.prepare('SELECT 1 FROM webhook_events WHERE event_id = ?').bind(ev.eventId).first();
   if (seen) return c.json({ ok: true, outcome: 'DUPLICATE_EVENT' });
 
-  const outcome = await settlePayment(c.env, ev);
-  // The application is paid: cancel its other (unused) QR charges at the bank, after the response.
-  // Never throws and never changes the answer; failures are retried by the payment cron.
-  if (outcome === 'PAID') c.executionCtx.waitUntil(cancelSiblingCharges(c.env, ev.paymentRef));
+  const { outcome, replay } = await settlePaymentDetailed(c.env, ev);
+  // The application was just paid: cancel its other (unused) QR charges at the bank, after the response.
+  // Never throws and never changes the answer; failures are retried by the payment cron. Skipped on a
+  // replay (already settled earlier): that delivery already tried, and the cron retries the rest.
+  if (outcome === 'PAID' && !replay) c.executionCtx.waitUntil(cancelSiblingCharges(c.env, ev.paymentRef));
 
   const ins = await c.env.DB.prepare(
     'INSERT INTO webhook_events (event_id, received_at, outcome) VALUES (?, ?, ?) ON CONFLICT (event_id) DO NOTHING',

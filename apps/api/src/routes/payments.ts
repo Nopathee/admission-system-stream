@@ -61,6 +61,11 @@ paymentRoutes.post('/applications/:id/payments', async (c) => {
     expiresAt,
   });
 
+  // Race: a settle may land while createCharge is in flight (another QR of this application got paid).
+  // Then this row is inserted PENDING after settle's batch expired the siblings, so it is not expired
+  // and the webhook's immediate cancel did not see it. The payment cron's cancel retry still cancels it
+  // (PENDING siblings of a PAID payment are included), and if it is paid first, settle marks it
+  // DUPLICATE with a refund alert — the money is never lost.
   const created: PaymentRow = {
     id: crypto.randomUUID(),
     ref,
@@ -74,6 +79,7 @@ paymentRoutes.post('/applications/:id/payments', async (c) => {
     receiptSentAt: null,
     lastCheckedAt: null,
     cancelledAt: null,
+    cancelAttemptedAt: null,
     createdAt: nowIso,
   };
   try {

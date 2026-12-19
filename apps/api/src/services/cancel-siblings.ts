@@ -11,6 +11,8 @@ export type Sibling = { id: string; ref: string; provider_ref: string };
 
 /** Binding calls per sibling: gateway cancel + cancelled_at stamp. */
 export const CANCEL_CALLS_PER_SIBLING = 2;
+/** The webhook cancels at most this many siblings inline (keeps it far below the subrequest limit); the cron does the rest. */
+export const WEBHOOK_CANCEL_MAX = 5;
 
 const SIBLING_WHERE = `s.application_id = p.application_id AND s.id != p.id
   AND s.status IN ('PENDING','EXPIRED') AND s.provider_ref IS NOT NULL AND s.cancelled_at IS NULL`;
@@ -57,7 +59,7 @@ export async function cancelSibling(db: D1Database, gw: PaymentGateway, s: Sibli
 export async function cancelSiblingCharges(env: Env, paymentRef: string): Promise<void> {
   try {
     const gw = getGateway(env);
-    for (const s of await siblingsOfPaid(env.DB, { ref: paymentRef }, 20)) {
+    for (const s of await siblingsOfPaid(env.DB, { ref: paymentRef }, WEBHOOK_CANCEL_MAX)) {
       await cancelSibling(env.DB, gw, s, new Date());
     }
   } catch (err) {
