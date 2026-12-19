@@ -177,7 +177,10 @@ async function settleOnce(env: SettleEnv, ev: SettleInput): Promise<SettleOutcom
         JSON.stringify({ status: before }), JSON.stringify({ status: after }), now,
       );
   // Each statement after the first runs only if the previous one changed a row (changes() > 0),
-  // so either all four land or none does; the batch is one D1 transaction.
+  // so either all four land or none does; the batch is one D1 transaction. The fifth (guarded by the
+  // last audit insert) expires the application's other PENDING payments so their QR stops being
+  // offered and the one-PENDING index stays consistent; it may change zero rows (no siblings).
+  // Their bank charges are cancelled afterwards, outside the batch (cancelSiblingCharges).
   const [payUpd] = await db.batch([
     db
       .prepare(
@@ -191,6 +194,9 @@ async function settleOnce(env: SettleEnv, ev: SettleInput): Promise<SettleOutcom
       .bind(review, now, app.id),
     audit('PAYMENT_CONFIRMED', 'PENDING_PAYMENT', paid),
     audit('BEGIN_REVIEW', paid, review),
+    db
+      .prepare(`UPDATE payments SET status = 'EXPIRED' WHERE application_id = ? AND id != ? AND status = 'PENDING' AND changes() > 0`)
+      .bind(app.id, pay.id),
   ]);
   if (!payUpd || payUpd.meta.changes === 0) return 'RACE';
 

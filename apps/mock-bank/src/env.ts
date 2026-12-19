@@ -3,7 +3,7 @@ import type { WebhookEvent } from '@adm/shared';
 /** Queue message: the event is generated once per pay action; replays reuse it. */
 export type WebhookJob = { event: WebhookEvent; badSignature: boolean };
 
-export type ChargeStatus = 'PENDING' | 'SUCCEEDED' | 'FAILED';
+export type ChargeStatus = 'PENDING' | 'SUCCEEDED' | 'FAILED' | 'CANCELLED';
 
 export type ChargeRow = {
   provider_ref: string;

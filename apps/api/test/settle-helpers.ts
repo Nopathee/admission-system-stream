@@ -39,7 +39,7 @@ export async function seedApp(status = 'PENDING_PAYMENT'): Promise<{ appId: stri
 
 export async function seedPayment(
   appId: string,
-  o: { status?: string; amount?: number; expiresAt?: string; createdAt?: string; lastCheckedAt?: string } = {},
+  o: { status?: string; amount?: number; expiresAt?: string; createdAt?: string; lastCheckedAt?: string; paidAt?: string; cancelledAt?: string } = {},
 ): Promise<{ id: string; ref: string; providerRef: string }> {
   const id = crypto.randomUUID();
   const ref = `P${id.replace(/-/g, '').slice(0, 11).toUpperCase()}`;
@@ -52,6 +52,8 @@ export async function seedPayment(
     o.createdAt ?? new Date().toISOString(),
   ).run();
   if (o.lastCheckedAt) await env.DB.prepare('UPDATE payments SET last_checked_at = ? WHERE id = ?').bind(o.lastCheckedAt, id).run();
+  if (o.paidAt) await env.DB.prepare('UPDATE payments SET paid_at = ? WHERE id = ?').bind(o.paidAt, id).run();
+  if (o.cancelledAt) await env.DB.prepare('UPDATE payments SET cancelled_at = ? WHERE id = ?').bind(o.cancelledAt, id).run();
   return { id, ref, providerRef };
 }
 
@@ -102,3 +104,42 @@ export async function flushQueue(sent: EmailMessage[]): Promise<void> {
   await handleNotifyBatch(b, env as unknown as Env);
   await getQueueResult(b, ctx);
 }
+
+export type BankCharge = { status: 'PENDING' | 'SUCCEEDED' | 'FAILED' | 'CANCELLED'; amountSatang: number };
+export type CancelAnswer = 'CANCELLED' | 'NOT_CANCELLABLE' | 'error' | 'throw';
+
+/**
+ * MOCK_BANK stub: GET /charges/:ref answers from `charges` (unknown → 500);
+ * POST /charges/:ref/cancel answers from `cancels` (default 'CANCELLED'). Records every call.
+ */
+export function stubBank(charges: Record<string, BankCharge | 'throw'> = {}, cancels: Record<string, CancelAnswer> = {}) {
+  const gets: string[] = [];
+  const cancelled: string[] = [];
+  const auth: (string | null)[] = [];
+  const fetcher = {
+    async fetch(req: Request): Promise<Response> {
+      auth.push(req.headers.get('authorization'));
+      const path = new URL(req.url).pathname;
+      const m = /^\/charges\/([^/]+)\/cancel$/.exec(path);
+      if (m && req.method === 'POST') {
+        const ref = decodeURIComponent(m[1]!);
+        cancelled.push(ref);
+        const a = cancels[ref] ?? 'CANCELLED';
+        if (a === 'throw') throw new Error('network');
+        if (a === 'error') return new Response('down', { status: 503 });
+        if (a === 'NOT_CANCELLABLE') return Response.json({ error: 'NOT_CANCELLABLE' }, { status: 409 });
+        return Response.json({ providerRef: ref, status: 'CANCELLED' });
+      }
+      const ref = decodeURIComponent(path.replace('/charges/', ''));
+      gets.push(ref);
+      const c = charges[ref];
+      if (c === 'throw') throw new Error('network');
+      if (!c) return new Response('nope', { status: 500 });
+      return Response.json({ providerRef: ref, ...c });
+    },
+  } as unknown as Fetcher;
+  return { gets, cancelled, auth, fetcher };
+}
+
+export const cancelledAt = async (id: string) =>
+  (await env.DB.prepare('SELECT cancelled_at FROM payments WHERE id = ?').bind(id).first<{ cancelled_at: string | null }>())!.cancelled_at;

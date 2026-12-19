@@ -9,7 +9,8 @@ type GatewayEnv = Pick<Env, 'MOCK_BANK' | 'MOCK_BANK_API_KEY' | 'WEBHOOK_SECRET'
 export class MockBankGateway implements PaymentGateway {
   constructor(private readonly env: GatewayEnv) {}
 
-  private async call(path: string, init: RequestInit = {}): Promise<unknown> {
+  /** Sends an authenticated request; returns the status and parsed JSON body. Network/JSON errors → 502. */
+  private async send(path: string, init: RequestInit = {}): Promise<{ status: number; body: unknown }> {
     let res: Response;
     try {
       res = await this.env.MOCK_BANK.fetch(
@@ -21,15 +22,17 @@ export class MockBankGateway implements PaymentGateway {
     } catch {
       throw new ApiError(502, 'GATEWAY_ERROR');
     }
-    if (!res.ok) {
-      await res.body?.cancel();
-      throw new ApiError(502, 'GATEWAY_ERROR');
-    }
     try {
-      return await res.json();
+      return { status: res.status, body: await res.json() };
     } catch {
       throw new ApiError(502, 'GATEWAY_ERROR');
     }
+  }
+
+  private async call(path: string, init: RequestInit = {}): Promise<unknown> {
+    const { status, body } = await this.send(path, init);
+    if (status < 200 || status > 299) throw new ApiError(502, 'GATEWAY_ERROR');
+    return body;
   }
 
   async createCharge(i: ChargeInput): Promise<ChargeResult> {
@@ -46,12 +49,20 @@ export class MockBankGateway implements PaymentGateway {
     const b = (await this.call(`/charges/${encodeURIComponent(providerRef)}`)) as Partial<ChargeStatus> | null;
     if (
       !b ||
-      (b.status !== 'PENDING' && b.status !== 'SUCCEEDED' && b.status !== 'FAILED') ||
+      (b.status !== 'PENDING' && b.status !== 'SUCCEEDED' && b.status !== 'FAILED' && b.status !== 'CANCELLED') ||
       typeof b.amountSatang !== 'number'
     ) {
       throw new ApiError(502, 'GATEWAY_ERROR');
     }
     return { status: b.status, amountSatang: b.amountSatang };
+  }
+
+  async cancelCharge(providerRef: string): Promise<'CANCELLED' | 'NOT_CANCELLABLE'> {
+    const { status, body } = await this.send(`/charges/${encodeURIComponent(providerRef)}/cancel`, { method: 'POST' });
+    const b = body as { status?: unknown; error?: unknown } | null;
+    if (status === 200 && b?.status === 'CANCELLED') return 'CANCELLED';
+    if (status === 409 && b?.error === 'NOT_CANCELLABLE') return 'NOT_CANCELLABLE';
+    throw new ApiError(502, 'GATEWAY_ERROR');
   }
 
   async verifyWebhook(req: Request): Promise<WebhookEvent> {

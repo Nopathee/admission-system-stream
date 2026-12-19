@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { env } from 'cloudflare:test';
 import './helpers';
 import { captureEnv, fetchApp } from './auth-helpers';
-import { all, event, flushQueue, q, resetPaymentData, seedApp, seedPayment, sendHook, setRound } from './settle-helpers';
+import { all, cancelledAt, event, flushQueue, q, resetPaymentData, seedApp, seedPayment, sendHook, setRound, stubBank } from './settle-helpers';
 import type { Json } from './settle-helpers';
 import type { Env } from '../src/env';
 
@@ -246,5 +246,91 @@ describe('settle batch guard (D1/SQLite semantics relied on)', () => {
       env.DB.prepare(`UPDATE applications SET status = 'UNDER_REVIEW' WHERE id = ? AND changes() > 0`).bind(appId),
     ]);
     expect(await appStatus(appId)).toBe('PENDING_PAYMENT');
+  });
+});
+
+describe('cancel unused QR charges once the application is paid', () => {
+  beforeEach(resetPaymentData);
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+
+  it('paying A expires PENDING sibling B in the settle and cancels B and EXPIRED sibling C at the bank (cancelled_at set)', async () => {
+    const { env: base } = captureEnv();
+    const { appId } = await seedApp();
+    const { appId: otherApp } = await seedApp();
+    const c = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(40 * 60_000), createdAt: ago(55 * 60_000) });
+    const a = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(20 * 60_000), createdAt: ago(35 * 60_000) });
+    const b = await seedPayment(appId);
+    const other = await seedPayment(otherApp);
+    const bank = stubBank();
+    const res = await sendHook({ ...base, MOCK_BANK: bank.fetcher }, event(a));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, outcome: 'PAID' });
+    expect((await payStatus(a.id)).status).toBe('PAID');
+    expect((await payStatus(b.id)).status).toBe('EXPIRED');
+    expect((await payStatus(c.id)).status).toBe('EXPIRED');
+    expect(bank.cancelled.sort()).toEqual([b.providerRef, c.providerRef].sort());
+    expect(bank.auth.every((h) => h === 'Bearer test-mock-bank-key')).toBe(true);
+    expect(await cancelledAt(b.id)).toBeTruthy();
+    expect(await cancelledAt(c.id)).toBeTruthy();
+    expect(await cancelledAt(a.id)).toBeNull();
+    expect((await payStatus(other.id)).status).toBe('PENDING');
+    expect(await cancelledAt(other.id)).toBeNull();
+  });
+
+  it('a failing bank cancel (503 or network error) never changes the webhook answer; cancelled_at stays NULL', async () => {
+    for (const answer of ['error', 'throw'] as const) {
+      const { env: base } = captureEnv();
+      const { appId } = await seedApp();
+      const a = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(60_000) });
+      const b = await seedPayment(appId);
+      const bank = stubBank({}, { [b.providerRef]: answer });
+      const res = await sendHook({ ...base, MOCK_BANK: bank.fetcher }, event(a));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true, outcome: 'PAID' });
+      expect(bank.cancelled).toEqual([b.providerRef]);
+      expect((await payStatus(b.id)).status).toBe('EXPIRED');
+      expect(await cancelledAt(b.id)).toBeNull();
+    }
+  });
+
+  it('bank NOT_CANCELLABLE (paid meanwhile) → sibling left as is, cancelled_at NULL; its own success → DUPLICATE', async () => {
+    const { env: base } = captureEnv();
+    const { appId } = await seedApp();
+    const a = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(60_000) });
+    const b = await seedPayment(appId);
+    const bank = stubBank({}, { [b.providerRef]: 'NOT_CANCELLABLE' });
+    const e = { ...base, MOCK_BANK: bank.fetcher };
+    expect(((await (await sendHook(e, event(a))).json()) as Json).outcome).toBe('PAID');
+    expect((await payStatus(b.id)).status).toBe('EXPIRED');
+    expect(await cancelledAt(b.id)).toBeNull();
+    expect(((await (await sendHook(e, event(b))).json()) as Json).outcome).toBe('DUPLICATE');
+    expect(await alertsOf('DUPLICATE_PAYMENT')).toHaveLength(1);
+  });
+
+  it('a replayed success (event row lost) neither re-expires nor re-cancels a cancelled sibling', async () => {
+    const { env: base, sent } = captureEnv();
+    const { appId } = await seedApp();
+    const a = await seedPayment(appId, { status: 'EXPIRED', expiresAt: ago(60_000) });
+    const b = await seedPayment(appId);
+    const bank = stubBank();
+    const e = { ...base, MOCK_BANK: bank.fetcher };
+    const ev = event(a);
+    await sendHook(e, ev);
+    const stamp = await cancelledAt(b.id);
+    await env.DB.prepare('DELETE FROM webhook_events').run();
+    expect(((await (await sendHook(e, ev)).json()) as Json).outcome).toBe('PAID');
+    expect(bank.cancelled).toEqual([b.providerRef]);
+    expect(await cancelledAt(b.id)).toBe(stamp);
+    expect(await audits(appId)).toHaveLength(2);
+    expect(sent).toHaveLength(1);
+  });
+
+  it('no siblings → no bank call', async () => {
+    const { env: base } = captureEnv();
+    const { appId } = await seedApp();
+    const a = await seedPayment(appId);
+    const bank = stubBank();
+    await sendHook({ ...base, MOCK_BANK: bank.fetcher }, event(a));
+    expect(bank.cancelled).toHaveLength(0);
   });
 });

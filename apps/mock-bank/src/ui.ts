@@ -5,7 +5,7 @@ export function esc(v: unknown): string {
   return String(v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 }
 
-const STATUS_TH: Record<ChargeRow['status'], string> = { PENDING: 'รอชำระ', SUCCEEDED: 'จ่ายสำเร็จแล้ว', FAILED: 'จ่ายไม่สำเร็จ' };
+const STATUS_TH: Record<ChargeRow['status'], string> = { PENDING: 'รอชำระ', SUCCEEDED: 'จ่ายสำเร็จแล้ว', FAILED: 'จ่ายไม่สำเร็จ', CANCELLED: 'ยกเลิกแล้ว' };
 
 function layout(title: string, body: string): string {
   return `<!doctype html><html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -25,6 +25,7 @@ export function chargeActions(c: ChargeRow): string {
   if (c.status === 'PENDING') {
     return actionForm(c.provider_ref, 'pay', 'outcome', 'success', 'จ่ายสำเร็จ', 'ok') + ' ' + actionForm(c.provider_ref, 'pay', 'outcome', 'fail', 'จ่ายไม่สำเร็จ', 'no');
   }
+  if (c.status === 'CANCELLED') return '<span class="muted">ยกเลิกแล้ว — ชำระไม่ได้</span>';
   return actionForm(c.provider_ref, 'replay', 'mode', 'same', 'ส่ง webhook ซ้ำ', 'alt') + ' ' + actionForm(c.provider_ref, 'replay', 'mode', 'bad-signature', 'ส่ง webhook ลายเซ็นผิด', 'alt');
 }
 

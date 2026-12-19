@@ -240,6 +240,36 @@ describe('MockBankGateway', () => {
   it('old timestamp → 401 STALE_WEBHOOK', async () => {
     await expect(gw().verifyWebhook(await hook(body, now() - 400))).rejects.toMatchObject({ status: 401, code: 'STALE_WEBHOOK' });
   });
+  it('cancelCharge: POST /charges/:ref/cancel with bearer; 200 → CANCELLED, 409 NOT_CANCELLABLE → NOT_CANCELLABLE', async () => {
+    const bank = makeBank();
+    const g = new MockBankGateway(withBank(env as unknown as Env, bank));
+    bank.respond = async () => Response.json({ providerRef: 'PR1', status: 'CANCELLED' });
+    expect(await g.cancelCharge('PR 1')).toBe('CANCELLED');
+    expect(bank.calls[0]).toMatchObject({ path: '/charges/PR%201/cancel', method: 'POST', auth: 'Bearer test-mock-bank-key' });
+    bank.respond = async () => Response.json({ error: 'NOT_CANCELLABLE' }, { status: 409 });
+    expect(await g.cancelCharge('PR1')).toBe('NOT_CANCELLABLE');
+  });
+  it('cancelCharge: other errors → 502 GATEWAY_ERROR', async () => {
+    const bank = makeBank();
+    const g = new MockBankGateway(withBank(env as unknown as Env, bank));
+    for (const r of [
+      () => new Response('down', { status: 503 }),
+      () => Response.json({ error: 'not found' }, { status: 404 }),
+      () => Response.json({ error: 'other' }, { status: 409 }),
+      () => Response.json({ status: 'PENDING' }),
+      () => new Response('not json'),
+    ]) {
+      bank.respond = async () => r();
+      await expect(g.cancelCharge('PR1')).rejects.toMatchObject({ status: 502, code: 'GATEWAY_ERROR' });
+    }
+    bank.respond = async () => { throw new Error('network'); };
+    await expect(g.cancelCharge('PR1')).rejects.toMatchObject({ status: 502, code: 'GATEWAY_ERROR' });
+  });
+  it('getCharge accepts CANCELLED', async () => {
+    const bank = makeBank();
+    bank.respond = async () => Response.json({ providerRef: 'PR1', status: 'CANCELLED', amountSatang: 100 });
+    expect(await new MockBankGateway(withBank(env as unknown as Env, bank)).getCharge('PR1')).toEqual({ status: 'CANCELLED', amountSatang: 100 });
+  });
   it('validly signed but malformed body → 400', async () => {
     await expect(gw().verifyWebhook(await hook('not json', now()))).rejects.toMatchObject({ status: 400 });
     await expect(gw().verifyWebhook(await hook('{"eventId":"x"}', now()))).rejects.toMatchObject({ status: 400 });

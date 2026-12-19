@@ -1,6 +1,8 @@
 import type { Env } from '../env';
 import { metric } from '../lib/metrics';
 import { getGateway } from '../payments/gateway';
+import { CANCEL_CALLS_PER_SIBLING, cancelSibling, siblingsOfPaid } from '../services/cancel-siblings';
+import type { Sibling } from '../services/cancel-siblings';
 import { RECEIPT_CALLS, SETTLE_MAX_CALLS, sendReceipt, settlePayment } from '../services/settle';
 
 export type CronJob = { name: string; run: (env: Env, now: Date) => Promise<unknown> };
@@ -16,6 +18,13 @@ const RECEIPT_RETRY_BATCH = 5;
 const EXPIRED_RECHECK_WINDOW_MS = 60 * 60_000;
 /** …but at most once per this interval each. */
 const EXPIRED_RECHECK_INTERVAL_MS = 10 * 60_000;
+/** Unused sibling charges of a PAID payment are retried once paid this long ago (the webhook's own cancel had its chance)… */
+const CANCEL_RETRY_MIN_AGE_MS = 2 * 60_000;
+/** …while paid less than this long ago (bounds retries of a charge the bank keeps refusing), */
+const CANCEL_RETRY_WINDOW_MS = 24 * 60 * 60_000;
+/** …each at most once per this interval, ≤ this many per run. */
+const CANCEL_RETRY_INTERVAL_MS = 10 * 60_000;
+const CANCEL_RETRY_BATCH = 3;
 
 type Candidate = { id: string; ref: string; provider_ref: string };
 /**
@@ -28,6 +37,8 @@ export const PAYMENT_CRON_CALL_BUDGET = 30;
 const RECONCILE_CALL_BUDGET = PAYMENT_CRON_CALL_BUDGET - 1;
 /** Worst case per reconciled payment: gateway fetch + one settle attempt. */
 const RECONCILE_CALLS_PER_PAYMENT = 1 + SETTLE_MAX_CALLS;
+/** The cancel retry leaves at least this much so reconcile can always check one payment (plus its select). */
+const RECONCILE_MIN_RESERVE = 1 + RECONCILE_CALLS_PER_PAYMENT;
 
 /** Marks past-due PENDING payments EXPIRED; returns how many. */
 export async function expirePayments(env: Env, now: Date): Promise<number> {
@@ -46,6 +57,8 @@ export type ReconcileResult = {
   errors: number;
   calls: number;
   budgetExhausted: boolean;
+  /** Unused sibling charges confirmed cancelled at the bank this run. */
+  cancelled: number;
 };
 
 /**
@@ -56,7 +69,10 @@ export type ReconcileResult = {
  *    all, fewer if the budget runs out — the rest wait for the next run), and settles finished charges
  *    through the webhook's settlePayment (EXPIRED + bank FAILED → FAILED, so it drops out).
  *    Payments with an open AMOUNT_MISMATCH alert are skipped (staff must act).
- * A gateway/settle error for one payment is logged and skipped, never thrown.
+ * 3. cancels at the bank unused sibling charges of applications paid by another payment (see
+ *    cancel-siblings): first a retry pass (≤ 3, paid 2 min–24 h ago, each ≤ once per 10 min) right after
+ *    the receipts, then inline for payments this run settled PAID, from whatever budget is left over.
+ * A gateway/settle/cancel error for one payment is logged and skipped, never thrown.
  */
 export async function reconcilePayments(
   env: Env,
@@ -64,7 +80,7 @@ export async function reconcilePayments(
   opts: { budget?: number } = {},
 ): Promise<ReconcileResult> {
   const budget = opts.budget ?? RECONCILE_CALL_BUDGET;
-  const out: ReconcileResult = { receipts: 0, checked: 0, settled: 0, errors: 0, calls: 0, budgetExhausted: false };
+  const out: ReconcileResult = { receipts: 0, checked: 0, settled: 0, errors: 0, calls: 0, budgetExhausted: false, cancelled: 0 };
   const left = () => budget - out.calls;
 
   // 1. receipts
@@ -87,8 +103,47 @@ export async function reconcilePayments(
     }
   }
 
-  // 2. reconcile: PENDING first, then recently-EXPIRED; ≤ 20 gateway calls in all, within budget.
   const gw = getGateway(env);
+  const cancelAll = async (siblings: Sibling[]) => {
+    for (const s of siblings) {
+      out.calls += CANCEL_CALLS_PER_SIBLING;
+      const r = await cancelSibling(env.DB, gw, s, now);
+      if (r === 'CANCELLED') out.cancelled++;
+      else if (r === 'ERROR') out.errors++;
+    }
+  };
+
+  // 1b. retry cancelling unused sibling charges (the webhook's immediate cancel failed or never ran).
+  // select + stamp + 2 per sibling; always leaves room for reconcile to check one payment.
+  const cancelCap = Math.min(CANCEL_RETRY_BATCH, Math.floor((left() - 2 - RECONCILE_MIN_RESERVE) / CANCEL_CALLS_PER_SIBLING));
+  if (cancelCap > 0) {
+    out.calls++;
+    const { results: retry } = await env.DB.prepare(
+      `SELECT s.id, s.ref, s.provider_ref FROM payments p
+       JOIN payments s ON s.application_id = p.application_id AND s.id != p.id
+         AND s.status IN ('PENDING','EXPIRED') AND s.provider_ref IS NOT NULL AND s.cancelled_at IS NULL
+       WHERE p.status = 'PAID' AND p.paid_at > ? AND p.paid_at <= ?
+         AND (s.last_checked_at IS NULL OR s.last_checked_at <= ?)
+       ORDER BY p.paid_at ASC, s.created_at ASC LIMIT ?`,
+    )
+      .bind(
+        new Date(now.getTime() - CANCEL_RETRY_WINDOW_MS).toISOString(),
+        new Date(now.getTime() - CANCEL_RETRY_MIN_AGE_MS).toISOString(),
+        new Date(now.getTime() - CANCEL_RETRY_INTERVAL_MS).toISOString(),
+        cancelCap,
+      )
+      .all<Sibling>();
+    if (retry.length > 0) {
+      // Stamp before asking: a refusal (NOT_CANCELLABLE) or bank error waits 10 minutes, not one.
+      out.calls++;
+      await env.DB.prepare(`UPDATE payments SET last_checked_at = ? WHERE id IN (${retry.map(() => '?').join(',')})`)
+        .bind(now.toISOString(), ...retry.map((r) => r.id))
+        .run();
+      await cancelAll(retry);
+    }
+  }
+
+  // 2. reconcile: PENDING first, then recently-EXPIRED; ≤ 20 gateway calls in all, within budget.
   const mismatchOpen = `NOT EXISTS (
          SELECT 1 FROM alerts al WHERE al.kind = 'AMOUNT_MISMATCH' AND al.resolved_at IS NULL
            AND al.message LIKE '%paymentRef=' || p.ref || ' %'
@@ -128,7 +183,7 @@ export async function reconcilePayments(
     const expired = (
       await env.DB.prepare(
         `SELECT p.id, p.ref, p.provider_ref FROM payments p
-         WHERE p.status = 'EXPIRED' AND p.provider_ref IS NOT NULL
+         WHERE p.status = 'EXPIRED' AND p.provider_ref IS NOT NULL AND p.cancelled_at IS NULL
            AND p.expires_at > ? AND p.expires_at <= ?
            AND (p.last_checked_at IS NULL OR p.last_checked_at <= ?)
            AND ${mismatchOpen}
@@ -157,12 +212,14 @@ export async function reconcilePayments(
   // Report "budget cut this run short" only when the budget (not the 20 cap) was the limit.
   out.budgetExhausted = more && pendingRows.length + expiredRows.length < RECONCILE_BATCH;
 
-  for (const p of [...pendingRows, ...expiredRows]) {
+  const rows = [...pendingRows, ...expiredRows];
+  for (const [i, p] of rows.entries()) {
     out.checked++;
     try {
       out.calls++;
       const charge = await gw.getCharge(p.provider_ref);
-      if (charge.status === 'PENDING') continue;
+      // CANCELLED: we cancelled it (cancelled_at stamp lost); nothing to settle.
+      if (charge.status === 'PENDING' || charge.status === 'CANCELLED') continue;
       out.calls += SETTLE_MAX_CALLS;
       const outcome = await settlePayment(env, {
         source: 'reconcile',
@@ -172,6 +229,15 @@ export async function reconcilePayments(
         amountSatang: charge.amountSatang,
       });
       if (outcome === 'PAID' || outcome === 'FAILED' || outcome === 'DUPLICATE') out.settled++;
+      if (outcome === 'PAID') {
+        // Cancel its unused siblings now, from slack only: the rows still to check keep their worst case.
+        const slack = left() - (rows.length - i - 1) * RECONCILE_CALLS_PER_PAYMENT;
+        const cap = Math.floor((slack - 1) / CANCEL_CALLS_PER_SIBLING);
+        if (cap > 0) {
+          out.calls++;
+          await cancelAll(await siblingsOfPaid(env.DB, { id: p.id }, cap));
+        }
+      }
     } catch (err) {
       out.errors++;
       console.error(JSON.stringify({ level: 'error', msg: 'reconcile_failed', paymentId: p.id, errorName: (err as Error).name }));

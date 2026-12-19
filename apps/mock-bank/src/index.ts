@@ -35,6 +35,8 @@ const err = (message: string) => ({ error: message });
 // Every method (incl. HEAD/OPTIONS) needs the bearer; /charges/:ref/pay|replay have extra path segments so don't match.
 app.use('/charges', bearer);
 app.use('/charges/:providerRef', bearer);
+// cancel is an api → bank call (not a UI action): bearer only, never the same-origin UI exemption.
+app.use('/charges/:providerRef/cancel', bearer);
 
 async function bearer(c: { req: { header(n: string): string | undefined }; env: Env; json: (b: unknown, s: 401) => Response }, next: () => Promise<void>) {
   const h = c.req.header('Authorization') ?? '';
@@ -78,6 +80,19 @@ app.get('/charges/:providerRef', async (c) => {
   return c.json({ providerRef: row.provider_ref, status: row.status, amountSatang: row.amount_satang });
 });
 
+/** PENDING → CANCELLED (atomic); already CANCELLED → 200 (idempotent); SUCCEEDED/FAILED → 409. */
+app.post('/charges/:providerRef/cancel', async (c) => {
+  const ref = c.req.param('providerRef');
+  const won = await c.env.DB.prepare("UPDATE charges SET status = 'CANCELLED' WHERE provider_ref = ? AND status = 'PENDING' RETURNING status")
+    .bind(ref)
+    .first<{ status: string }>();
+  if (won) return c.json({ providerRef: ref, status: 'CANCELLED' });
+  const row = await c.env.DB.prepare('SELECT status FROM charges WHERE provider_ref = ?').bind(ref).first<{ status: string }>();
+  if (!row) return c.json(err('not found'), 404);
+  if (row.status === 'CANCELLED') return c.json({ providerRef: ref, status: 'CANCELLED' });
+  return c.json(err('NOT_CANCELLABLE'), 409);
+});
+
 // ---- UI + UI-triggered actions (customer side: no bearer, same-origin only) ----
 const sameOrigin = async (c: { req: { header(n: string): string | undefined; url: string }; json: (b: unknown, s: 403) => Response }, next: () => Promise<void>) => {
   if (c.req.header('Origin') !== new URL(c.req.url).origin) return c.json(err('forbidden'), 403);
@@ -106,8 +121,9 @@ app.post('/charges/:providerRef/pay', async (c) => {
     "UPDATE charges SET status = ?, event_id = ?, event_type = ?, occurred_at = ? WHERE provider_ref = ? AND status = 'PENDING' RETURNING *",
   ).bind(value === 'success' ? 'SUCCEEDED' : 'FAILED', event.eventId, event.type, event.occurredAt, ref).first<ChargeRow>();
   if (!row) {
-    const exists = await c.env.DB.prepare('SELECT 1 AS x FROM charges WHERE provider_ref = ?').bind(ref).first();
-    return c.json(err(exists ? 'already resolved' : 'not found'), exists ? 409 : 404);
+    const cur = await c.env.DB.prepare('SELECT status FROM charges WHERE provider_ref = ?').bind(ref).first<{ status: string }>();
+    if (!cur) return c.json(err('not found'), 404);
+    return c.json(err(cur.status === 'CANCELLED' ? 'cancelled' : 'already resolved'), 409);
   }
   event.paymentRef = row.payment_ref;
   event.amountSatang = row.amount_satang;

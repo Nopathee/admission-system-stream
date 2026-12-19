@@ -73,6 +73,7 @@ paymentRoutes.post('/applications/:id/payments', async (c) => {
     paidAt: null,
     receiptSentAt: null,
     lastCheckedAt: null,
+    cancelledAt: null,
     createdAt: nowIso,
   };
   try {

@@ -161,6 +161,72 @@ describe('pay + webhooks', () => {
   });
 });
 
+describe('cancel (api → bank)', () => {
+  const cancel = (ref: string, e: Env = env, headers: Record<string, string> = AUTH) =>
+    req(`/charges/${ref}/cancel`, { method: 'POST', headers }, e);
+  const statusOf = async (ref: string) => ((await (await req(`/charges/${ref}`, { headers: AUTH })).json()) as { status: string }).status;
+
+  it('needs the bearer: none/wrong → 401 (even same-origin, like a UI post), charge untouched', async () => {
+    const { body } = await createCharge();
+    expect((await cancel(body.providerRef, env, {})).status).toBe(401);
+    expect((await cancel(body.providerRef, env, { Authorization: 'Bearer nope' })).status).toBe(401);
+    expect((await cancel(body.providerRef, env, { Origin: ORIGIN, 'Content-Type': 'application/json' })).status).toBe(401);
+    expect((await req(`/charges/${body.providerRef}/cancel`, { method: 'GET' })).status).toBe(401);
+    expect(await statusOf(body.providerRef)).toBe('PENDING');
+  });
+
+  it('PENDING → CANCELLED (200), GET shows CANCELLED; repeat → 200 idempotent; unknown → 404', async () => {
+    const { body } = await createCharge();
+    const r1 = await cancel(body.providerRef);
+    expect(r1.status).toBe(200);
+    expect(await r1.json()).toMatchObject({ status: 'CANCELLED' });
+    expect(await statusOf(body.providerRef)).toBe('CANCELLED');
+    const r2 = await cancel(body.providerRef);
+    expect(r2.status).toBe(200);
+    expect(await r2.json()).toMatchObject({ status: 'CANCELLED' });
+    expect((await cancel('MBNOPE')).status).toBe(404);
+  });
+
+  it('SUCCEEDED or FAILED → 409 NOT_CANCELLABLE, status kept', async () => {
+    const { e } = makeEnv();
+    for (const outcome of ['success', 'fail']) {
+      const { body } = await createCharge(e);
+      await uiPost(`/charges/${body.providerRef}/pay`, { outcome }, e);
+      const r = await cancel(body.providerRef, e);
+      expect(r.status).toBe(409);
+      expect(await r.json()).toEqual({ error: 'NOT_CANCELLABLE' });
+      expect(await statusOf(body.providerRef)).toBe(outcome === 'success' ? 'SUCCEEDED' : 'FAILED');
+    }
+  });
+
+  it('paying a CANCELLED charge → 409 and no webhook job; UI shows ยกเลิกแล้ว without pay buttons', async () => {
+    const { e, sent } = makeEnv();
+    const { body } = await createCharge(e, 98700);
+    await cancel(body.providerRef, e);
+    expect((await uiPost(`/charges/${body.providerRef}/pay`, { outcome: 'success' }, e)).status).toBe(409);
+    expect(sent).toHaveLength(0);
+    expect(await statusOf(body.providerRef)).toBe('CANCELLED');
+    const html = await (await req(`/pay?payload=${encodeURIComponent(body.qrPayload)}`)).text();
+    expect(html).toContain('ยกเลิกแล้ว');
+    expect(html).not.toContain(`/charges/${body.providerRef}/pay`);
+  });
+
+  it('concurrent cancel and pay: exactly one wins', async () => {
+    const { e, sent } = makeEnv();
+    const { body } = await createCharge(e);
+    const [c, p] = await Promise.all([cancel(body.providerRef, e), uiPost(`/charges/${body.providerRef}/pay`, { outcome: 'success' }, e)]);
+    const st = await statusOf(body.providerRef);
+    if (st === 'CANCELLED') {
+      expect([c.status, p.status]).toEqual([200, 409]);
+      expect(sent).toHaveLength(0);
+    } else {
+      expect(st).toBe('SUCCEEDED');
+      expect([c.status, p.status]).toEqual([409, 200]);
+      expect(sent).toHaveLength(1);
+    }
+  });
+});
+
 describe('queue consumer', () => {
   const event: WebhookEvent = { eventId: 'EVT1', type: 'charge.succeeded', providerRef: 'MBX', paymentRef: 'PAY1', amountSatang: 100, occurredAt: '2026-12-20T00:00:00.000Z' };
   function batch(job: WebhookJob, attempts = 1) {
