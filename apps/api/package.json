@@ -1,0 +1,25 @@
+{
+  "name": "@adm/api",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "db:generate": "drizzle-kit generate"
+  },
+  "dependencies": {
+    "@adm/shared": "workspace:*",
+    "drizzle-orm": "^0.45.4",
+    "hono": "^4"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "@cloudflare/workers-types": "^4",
+    "drizzle-kit": "^0.31.11",
+    "vite": "^7",
+    "vitest": "^4.1.0",
+    "wrangler": "^4"
+  }
+}

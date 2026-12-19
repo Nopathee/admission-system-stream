@@ -1,0 +1,103 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "admission-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "observability": { "enabled": true },
+  "triggers": { "crons": ["* * * * *"] },
+
+  "vars": {
+    "ENVIRONMENT": "test",
+    "WEB_ORIGIN": "http://localhost:5173",
+    "ADMIN_ORIGIN": "http://localhost:5174",
+    "DEMO_MODE": "true",
+    "PROMPTPAY_BILLER_ID": "010556999999901",
+    "PAYMENT_TTL_MINUTES": "15",
+    "OTP_TTL_MINUTES": "5",
+    "ALERT_EMAIL": "alerts@example.com",
+    "ACCESS_TEAM_DOMAIN": "example.cloudflareaccess.com",
+    "ACCESS_AUD": "dev-aud",
+    "CF_ACCOUNT_ID": "dev-account"
+  },
+
+  "d1_databases": [
+    { "binding": "DB", "database_name": "admission-dev", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }
+  ],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "admission-files-dev" }],
+  "kv_namespaces": [{ "binding": "CACHE", "id": "00000000000000000000000000000000" }],
+  "queues": {
+    "producers": [{ "binding": "NOTIFY_QUEUE", "queue": "notifications-dev" }],
+    "consumers": [
+      { "queue": "notifications-dev", "max_retries": 3, "dead_letter_queue": "notifications-dlq-dev" },
+      { "queue": "notifications-dlq-dev" }
+    ]
+  },
+  "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "admission_metrics_dev" }],
+  "ratelimits": [{ "name": "OTP_RATE", "namespace_id": "1001", "simple": { "limit": 5, "period": 60 } }],
+  "services": [{ "binding": "MOCK_BANK", "service": "admission-mock-bank" }],
+
+  "env": {
+    "staging": {
+      "vars": {
+        "ENVIRONMENT": "staging",
+        "WEB_ORIGIN": "<fill-in>",
+        "ADMIN_ORIGIN": "<fill-in>",
+        "DEMO_MODE": "true",
+        "PROMPTPAY_BILLER_ID": "010556999999901",
+        "PAYMENT_TTL_MINUTES": "15",
+        "OTP_TTL_MINUTES": "5",
+        "ALERT_EMAIL": "<fill-in>",
+        "ACCESS_TEAM_DOMAIN": "<fill-in>",
+        "ACCESS_AUD": "<fill-in>",
+        "CF_ACCOUNT_ID": "<fill-in>"
+      },
+      "d1_databases": [
+        { "binding": "DB", "database_name": "admission-staging", "database_id": "<fill-in>", "migrations_dir": "migrations" }
+      ],
+      "r2_buckets": [{ "binding": "FILES", "bucket_name": "admission-files-staging" }],
+      "kv_namespaces": [{ "binding": "CACHE", "id": "<fill-in>" }],
+      "queues": {
+        "producers": [{ "binding": "NOTIFY_QUEUE", "queue": "notifications-staging" }],
+        "consumers": [
+          { "queue": "notifications-staging", "max_retries": 3, "dead_letter_queue": "notifications-dlq-staging" },
+          { "queue": "notifications-dlq-staging" }
+        ]
+      },
+      "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "admission_metrics_staging" }],
+      "ratelimits": [{ "name": "OTP_RATE", "namespace_id": "1002", "simple": { "limit": 5, "period": 60 } }],
+      "services": [{ "binding": "MOCK_BANK", "service": "admission-mock-bank-staging" }]
+    },
+    "production": {
+      "vars": {
+        "ENVIRONMENT": "production",
+        "WEB_ORIGIN": "<fill-in>",
+        "ADMIN_ORIGIN": "<fill-in>",
+        "DEMO_MODE": "true",
+        "PROMPTPAY_BILLER_ID": "010556999999901",
+        "PAYMENT_TTL_MINUTES": "15",
+        "OTP_TTL_MINUTES": "5",
+        "ALERT_EMAIL": "<fill-in>",
+        "ACCESS_TEAM_DOMAIN": "<fill-in>",
+        "ACCESS_AUD": "<fill-in>",
+        "CF_ACCOUNT_ID": "<fill-in>"
+      },
+      "d1_databases": [
+        { "binding": "DB", "database_name": "admission-production", "database_id": "<fill-in>", "migrations_dir": "migrations" }
+      ],
+      "r2_buckets": [{ "binding": "FILES", "bucket_name": "admission-files-production" }],
+      "kv_namespaces": [{ "binding": "CACHE", "id": "<fill-in>" }],
+      "queues": {
+        "producers": [{ "binding": "NOTIFY_QUEUE", "queue": "notifications-production" }],
+        "consumers": [
+          { "queue": "notifications-production", "max_retries": 3, "dead_letter_queue": "notifications-dlq-production" },
+          { "queue": "notifications-dlq-production" }
+        ]
+      },
+      "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "admission_metrics_production" }],
+      "ratelimits": [{ "name": "OTP_RATE", "namespace_id": "1003", "simple": { "limit": 5, "period": 60 } }],
+      "services": [{ "binding": "MOCK_BANK", "service": "admission-mock-bank-production" }]
+    }
+  }
+}
