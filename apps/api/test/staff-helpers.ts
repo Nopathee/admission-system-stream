@@ -14,11 +14,12 @@ export const NATIONAL_ID = '1101700230708';
 /** Mints a Cloudflare Access-style JWT signed with the per-run test key. */
 export async function accessToken(
   email: string | null,
-  o: { aud?: string; iss?: string; exp?: string | number; privateJwk?: string } = {},
+  o: { aud?: string; iss?: string; exp?: string | number; privateJwk?: string; alg?: string; kid?: string } = {},
 ): Promise<string> {
-  const key = await importJWK(JSON.parse(o.privateJwk ?? env.TEST_ACCESS_PRIVATE_JWK), 'ES256');
+  const alg = o.alg ?? 'ES256';
+  const key = await importJWK(JSON.parse(o.privateJwk ?? env.TEST_ACCESS_PRIVATE_JWK), alg);
   return new SignJWT(email === null ? {} : { email })
-    .setProtectedHeader({ alg: 'ES256', kid: 'test-access-key' })
+    .setProtectedHeader({ alg, kid: o.kid ?? 'test-access-key' })
     .setIssuer(o.iss ?? `https://${env.ACCESS_TEAM_DOMAIN}`)
     .setAudience(o.aud ?? env.ACCESS_AUD)
     .setIssuedAt()
@@ -95,4 +96,24 @@ export async function q<T = Json>(sql: string, ...binds: unknown[]): Promise<T |
 
 export async function all<T = Json>(sql: string, ...binds: unknown[]): Promise<T[]> {
   return (await env.DB.prepare(sql).bind(...binds).all<T>()).results;
+}
+
+/** env.DB whose first batch() runs `hook` just before it: simulates a concurrent write landing in between. */
+export function dbWithBeforeFirstBatch(hook: () => Promise<void>): D1Database {
+  let fired = false;
+  return new Proxy(env.DB, {
+    get(t, p) {
+      if (p === 'batch') {
+        return async (stmts: D1PreparedStatement[]) => {
+          if (!fired) {
+            fired = true;
+            await hook();
+          }
+          return t.batch(stmts);
+        };
+      }
+      const v = Reflect.get(t, p, t);
+      return typeof v === 'function' ? v.bind(t) : v;
+    },
+  });
 }

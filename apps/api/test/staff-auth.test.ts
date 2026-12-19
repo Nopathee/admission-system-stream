@@ -72,18 +72,30 @@ describe('staff auth (Cloudflare Access JWT)', () => {
     expect(res.status).toBe(401);
   });
 
-  it('the test JWKS is ignored outside ENVIRONMENT=test (team certs are fetched instead)', async () => {
+  it('outside ENVIRONMENT=test: team certs are fetched, the test key/ES256 is refused, RS256 from the certs works', async () => {
     const { env: e } = captureEnv();
-    const token = await accessToken(ADMIN_EMAIL, { iss: 'https://team-x.cloudflareaccess.com' });
-    const staging = { ...e, ENVIRONMENT: 'staging' as const, ACCESS_TEAM_DOMAIN: 'team-x.cloudflareaccess.com' };
-    expect((await staffFetch({ ...staging, ENVIRONMENT: 'test' }, { token }, 'GET', '/api/admin/me')).status).toBe(200);
-    // The team's real certs don't contain the test key → 401, never 200.
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ keys: [] }));
+    const domain = 'team-x.cloudflareaccess.com';
+    const staging = { ...e, ENVIRONMENT: 'staging' as const, ACCESS_TEAM_DOMAIN: domain };
+    const rs = await generateKeyPair('RS256', { extractable: true });
+    const rsPublic = { ...(await exportJWK(rs.publicKey)), kid: 'team-key', alg: 'RS256', use: 'sig' };
+    const rsPrivate = JSON.stringify({ ...(await exportJWK(rs.privateKey)), kid: 'team-key', alg: 'RS256' });
+    // The certs endpoint also lists the test public key: it must still be refused (ES256 not allowed).
+    const testPublic = (JSON.parse(e.ACCESS_TEST_JWKS!) as { keys: object[] }).keys;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ keys: [rsPublic, ...testPublic] }));
     try {
-      const res = await staffFetch(staging, { token }, 'GET', '/api/admin/me');
-      expect(res.status).toBe(401);
+      const esToken = await accessToken(ADMIN_EMAIL, { iss: `https://${domain}` });
+      // Same ES256 token is fine in the test branch…
+      expect((await staffFetch({ ...staging, ENVIRONMENT: 'test' }, { token: esToken }, 'GET', '/api/admin/me')).status).toBe(200);
+      // …but not against the real Access path.
+      expect((await staffFetch(staging, { token: esToken }, 'GET', '/api/admin/me')).status).toBe(401);
+
+      const rsToken = await accessToken(ADMIN_EMAIL, { iss: `https://${domain}`, alg: 'RS256', kid: 'team-key', privateJwk: rsPrivate });
+      const ok = await staffFetch(staging, { token: rsToken }, 'GET', '/api/admin/me');
+      expect(ok.status).toBe(200);
       expect(fetchSpy).toHaveBeenCalled();
-      expect(String(fetchSpy.mock.calls[0]![0])).toBe('https://team-x.cloudflareaccess.com/cdn-cgi/access/certs');
+      expect(String(fetchSpy.mock.calls[0]![0])).toBe(`https://${domain}/cdn-cgi/access/certs`);
+      // And the RS256 team token is refused in the test branch (only the test alg there).
+      expect((await staffFetch({ ...staging, ENVIRONMENT: 'test' }, { token: rsToken }, 'GET', '/api/admin/me')).status).toBe(401);
     } finally {
       fetchSpy.mockRestore();
     }

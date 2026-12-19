@@ -28,13 +28,19 @@ export async function ownedApplication(env: Pick<Env, 'DB'>, id: string, applica
   return row;
 }
 
-/** transition() + optimistic persist (WHERE status = from) + audit. */
+/**
+ * transition() + optimistic persist (WHERE status = from) + audit.
+ * `extra` statements join the same atomic batch, after the audit insert. They receive the audit row id
+ * and must guard themselves with `WHERE EXISTS (SELECT 1 FROM audit_logs WHERE id = ?)` so they only
+ * take effect when the transition did.
+ */
 export async function applyTransition(
   env: Pick<Env, 'DB'>,
   appId: string,
   event: ApplicationEvent,
   actor: Actor,
   patch: Partial<ApplicationRow> = {},
+  extra: (auditId: string) => D1PreparedStatement[] = () => [],
 ): Promise<ApplicationRow> {
   const db = drizzle(env.DB);
   const [row] = await db.select().from(applications).where(eq(applications.id, appId)).limit(1);
@@ -58,15 +64,17 @@ export async function applyTransition(
     .toSQL();
   // One atomic batch: the audit row is inserted only if the guarded UPDATE changed a row (changes() > 0),
   // so a transition is never persisted without its audit row (nor audited without being persisted).
+  const auditId = crypto.randomUUID();
   const [upd] = await env.DB.batch([
     env.DB.prepare(q.sql).bind(...q.params),
     env.DB.prepare(
       `INSERT INTO audit_logs (id, actor, action, entity, entity_id, before, after, created_at)
        SELECT ?, ?, ?, 'application', ?, ?, ?, ? WHERE changes() > 0`,
     ).bind(
-      crypto.randomUUID(), actorLabel(actor), event, appId,
+      auditId, actorLabel(actor), event, appId,
       JSON.stringify({ status: row.status }), JSON.stringify({ status: to }), now,
     ),
+    ...extra(auditId),
   ]);
   if (!upd || upd.results.length === 0) throw new ApiError(409, 'CONFLICT');
   const [updated] = await db.select().from(applications).where(eq(applications.id, appId)).limit(1);

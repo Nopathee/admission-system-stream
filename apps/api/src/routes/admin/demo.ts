@@ -19,7 +19,7 @@ const R2_MAX_PAGES = 10;
 
 const WIPE = [
   'documents', 'payments', 'webhook_events', 'reviews', 'applications', 'applicants',
-  'otp_challenges', 'sessions', 'dev_inbox', 'alerts',
+  'otp_challenges', 'sessions', 'dev_inbox', 'alerts', 'dead_letters', 'rate_counters',
 ];
 
 adminDemoRoutes.post('/demo/reset', demoOnly, async (c) => {

@@ -81,19 +81,24 @@ adminApplicationRoutes.get('/applications/:id', async (c) => {
 adminApplicationRoutes.get('/applications/:id/documents/:kind', async (c) => {
   const row = await loadApplication(c.env.DB, c.req.param('id'));
   const kind = parseKind(c.req.param('kind'));
-  const res = await documentDownload(c.env, row.id, kind);
-  await writeAudit(c.env.DB, { actor: staffActor(c.get('staff')), action: 'VIEW_DOCUMENT', entity: 'application', entityId: row.id, after: { kind } });
-  return res;
+  // Audited before the R2 object is opened.
+  return documentDownload(c.env, row.id, kind, () =>
+    writeAudit(c.env.DB, { actor: staffActor(c.get('staff')), action: 'VIEW_DOCUMENT', entity: 'application', entityId: row.id, after: { kind } }),
+  );
 });
 
 adminApplicationRoutes.post('/applications/:id/review', async (c) => {
   const staff = c.get('staff');
   const input = await readJson(c, reviewSchema);
   const comment = input.comment?.trim() || null;
-  const updated = await applyTransition(c.env, c.req.param('id'), input.action, staffActor(staff));
-  await c.env.DB.prepare(
-    'INSERT INTO reviews (id, application_id, reviewer_email, action, comment, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-  ).bind(crypto.randomUUID(), updated.id, staff.email, input.action, comment, new Date().toISOString()).run();
+  const appId = c.req.param('id');
+  // The reviews row is written in the transition's own batch, only if the transition happened.
+  const updated = await applyTransition(c.env, appId, input.action, staffActor(staff), {}, (auditId) => [
+    c.env.DB.prepare(
+      `INSERT INTO reviews (id, application_id, reviewer_email, action, comment, created_at)
+       SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM audit_logs WHERE id = ?)`,
+    ).bind(crypto.randomUUID(), appId, staff.email, input.action, comment, new Date().toISOString(), auditId),
+  ]);
   if (input.action === 'RETURN') {
     const a = await c.env.DB.prepare('SELECT email FROM applicants WHERE id = ?').bind(updated.applicantId).first<{ email: string }>();
     // The return is already committed: a queue hiccup is logged, not turned into a 500.

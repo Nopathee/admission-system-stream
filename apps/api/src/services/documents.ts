@@ -17,14 +17,21 @@ export function parseKind(raw: string): DocumentKind {
 /**
  * Streams an application's stored document from R2 as an attachment (never buffered).
  * Callers must have authorized access to `applicationId` already. 404 if no such document/object.
+ * `beforeOpen` (e.g. an audit write) runs once the document row is found, before R2 is touched.
  */
-export async function documentDownload(env: Pick<Env, 'DB' | 'FILES'>, applicationId: string, kind: DocumentKind): Promise<Response> {
+export async function documentDownload(
+  env: Pick<Env, 'DB' | 'FILES'>,
+  applicationId: string,
+  kind: DocumentKind,
+  beforeOpen?: () => Promise<void>,
+): Promise<Response> {
   const [doc] = await drizzle(env.DB)
     .select()
     .from(documents)
     .where(and(eq(documents.applicationId, applicationId), eq(documents.kind, kind)))
     .limit(1);
   if (!doc) throw new ApiError(404, 'NOT_FOUND');
+  if (beforeOpen) await beforeOpen();
   const obj = await env.FILES.get(doc.r2Key);
   if (!obj) throw new ApiError(404, 'NOT_FOUND');
   return new Response(obj.body, {

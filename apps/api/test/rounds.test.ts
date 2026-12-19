@@ -141,6 +141,8 @@ describe('rounds service + admin round/program routes', () => {
       env.DB.prepare(`INSERT INTO sessions (id_hash, applicant_id, expires_at) VALUES ('s1',?,?)`).bind(a.applicantId, now),
       env.DB.prepare(`INSERT INTO dev_inbox (id, to_email, subject, body, created_at) VALUES ('m1','x@y','s','b',?)`).bind(now),
       env.DB.prepare(`INSERT INTO alerts (id, kind, message, created_at) VALUES ('al1','K','m',?)`).bind(now),
+      env.DB.prepare(`INSERT INTO dead_letters (id, queue, payload, created_at) VALUES ('dl1','q','{}',?)`).bind(now),
+      env.DB.prepare(`INSERT INTO rate_counters (key, window_start, count) VALUES ('otp:x', 0, 3)`),
     ]);
 
     const t0 = Date.now();
@@ -150,7 +152,7 @@ describe('rounds service + admin round/program routes', () => {
     expect(out.filesDeleted).toBe(1);
     expect(out.filesRemaining).toBe(false);
 
-    for (const t of ['applicants', 'applications', 'documents', 'payments', 'webhook_events', 'reviews', 'otp_challenges', 'sessions', 'dev_inbox', 'alerts']) {
+    for (const t of ['applicants', 'applications', 'documents', 'payments', 'webhook_events', 'reviews', 'otp_challenges', 'sessions', 'dev_inbox', 'alerts', 'dead_letters', 'rate_counters']) {
       expect((await q(`SELECT COUNT(*) AS n FROM ${t}`))!.n, t).toBe(0);
     }
     expect((await env.FILES.list({ prefix: 'applications/' })).objects).toHaveLength(0);

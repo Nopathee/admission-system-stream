@@ -4,8 +4,9 @@ import './helpers';
 import { WEB, captureEnv, fetchApp, loginAs } from './auth-helpers';
 import type { Env } from '../src/env';
 import {
-  ADMIN_EMAIL, NATIONAL_ID, REVIEWER, all, q, resetStaffData, seedApplication, staffFetch,
+  ADMIN_EMAIL, NATIONAL_ID, REVIEWER, all, dbWithBeforeFirstBatch, q, resetStaffData, seedApplication, staffFetch,
 } from './staff-helpers';
+import { announceRound } from '../src/services/rounds';
 import type { Json } from './staff-helpers';
 
 const PDF = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 1, 2, 3]);
@@ -78,6 +79,30 @@ describe('staff review API', () => {
     expect(await q(`SELECT actor FROM audit_logs WHERE action = 'VIEW_DOCUMENT' AND entity_id = ?`, a.appId)).toEqual({ actor: `staff:${REVIEWER}` });
   });
 
+  it('staff document view is audited before R2 is opened (audit exists even if the object is gone)', async () => {
+    const { env: e } = captureEnv();
+    const a = await seedApplication('UNDER_REVIEW');
+    await env.DB.prepare(`INSERT INTO documents (id, application_id, kind, r2_key, mime, size, created_at) VALUES (?,?,?,?,?,?,?)`)
+      .bind(crypto.randomUUID(), a.appId, 'PHOTO', `applications/${a.appId}/missing`, 'image/png', 3, new Date().toISOString())
+      .run();
+    expect((await staffFetch(e, REVIEWER, 'GET', `/api/admin/applications/${a.appId}/documents/PHOTO`)).status).toBe(404);
+    expect(await q(`SELECT actor FROM audit_logs WHERE action = 'VIEW_DOCUMENT' AND entity_id = ?`, a.appId)).toEqual({ actor: `staff:${REVIEWER}` });
+  });
+
+  it('review: a transition that loses a race writes no reviews row (same transaction)', async () => {
+    const { env: base, sent } = captureEnv();
+    const a = await seedApplication('UNDER_REVIEW');
+    // Another reviewer returns it between our read and our write.
+    const e = { ...base, DB: dbWithBeforeFirstBatch(async () => {
+      await env.DB.prepare(`UPDATE applications SET status = 'RETURNED' WHERE id = ?`).bind(a.appId).run();
+    }) } as Env;
+    const res = await staffFetch(e, REVIEWER, 'POST', `/api/admin/applications/${a.appId}/review`, { action: 'RETURN', comment: 'x' });
+    expect(res.status).toBe(409);
+    expect(await q(`SELECT COUNT(*) AS n FROM reviews WHERE application_id = ?`, a.appId)).toEqual({ n: 0 });
+    expect(await q(`SELECT COUNT(*) AS n FROM audit_logs WHERE action = 'RETURN' AND entity_id = ?`, a.appId)).toEqual({ n: 0 });
+    expect(sent).toHaveLength(0);
+  });
+
   it('RETURN without comment → 400; VERIFY → VERIFIED with review row + audit', async () => {
     const { env: e, sent } = captureEnv();
     const a = await seedApplication('UNDER_REVIEW');
@@ -93,6 +118,7 @@ describe('staff review API', () => {
     expect(sent).toHaveLength(0);
     // Reviewing again is an invalid transition.
     expect((await staffFetch(e, REVIEWER, 'POST', `/api/admin/applications/${a.appId}/review`, { action: 'VERIFY' })).status).toBe(409);
+    expect(await q(`SELECT COUNT(*) AS n FROM reviews WHERE application_id = ?`, a.appId)).toEqual({ n: 1 });
   });
 
   it('RETURN → applicant sees returnComment + gets an email; resubmit → UNDER_REVIEW', async () => {
@@ -180,7 +206,7 @@ describe('staff review API', () => {
     sent.length = 0;
     const res = await staffFetch(e, ADMIN_EMAIL, 'POST', '/api/admin/rounds/r1/announce');
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ admitted: 1, rejected: 5 });
+    expect(await res.json()).toMatchObject({ admitted: 1, rejected: 5, verifiedWithoutResult: 1 });
 
     const status = async (id: string) => (await q<{ status: string }>('SELECT status FROM applications WHERE id = ?', id))!.status;
     expect(await status('mine1')).toBe('ADMITTED');
@@ -233,6 +259,24 @@ describe('staff review API', () => {
     expect(res.status).toBe(200);
     expect(batches).toEqual([100, 100, 5]);
     expect((await q(`SELECT COUNT(*) AS n FROM applications WHERE status = 'REJECTED'`))!.n).toBe(205);
+  });
+
+  it('announce still rejects an application whose status changed between the pre-check and the batch', async () => {
+    const { env: base, sent } = captureEnv();
+    const under = await seedApplication('UNDER_REVIEW');
+    const late = await seedApplication('PENDING_PAYMENT');
+    // Pre-check sees {UNDER_REVIEW, PENDING_PAYMENT}; a late webhook then moves `late` to PAID (unseen status).
+    const e = { ...base, DB: dbWithBeforeFirstBatch(async () => {
+      await env.DB.prepare(`UPDATE applications SET status = 'PAID' WHERE id = ?`).bind(late.appId).run();
+    }) } as Env;
+    const out = await announceRound(e, 'r1', { kind: 'staff', email: ADMIN_EMAIL, role: 'admin' });
+    expect(out).toMatchObject({ admitted: 0, rejected: 2, verifiedWithoutResult: 0 });
+    for (const id of [under.appId, late.appId]) {
+      expect((await q('SELECT status FROM applications WHERE id = ?', id))!.status).toBe('REJECTED');
+    }
+    const audit = await q(`SELECT before FROM audit_logs WHERE action = 'ANNOUNCE_REJECT' AND entity_id = ?`, late.appId);
+    expect(JSON.parse(audit!.before as string)).toEqual({ status: 'PAID' });
+    expect(sent.map((m) => m.to).sort()).toEqual([under.email, late.email].sort());
   });
 
   it('announce outside REVIEW → 409', async () => {

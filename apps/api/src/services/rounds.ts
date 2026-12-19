@@ -59,7 +59,20 @@ export async function getRound(env: Pick<Env, 'DB'>, roundId: string): Promise<R
 /** Statuses announce leaves alone: never submitted, or already final. */
 const NOT_ANNOUNCED: ApplicationStatus[] = ['DRAFT', 'ADMITTED', 'REJECTED', 'CONFIRMED', 'FORFEITED'];
 
-export type AnnounceResult = { admitted: number; rejected: number; emailsFailed: number };
+export type AnnounceResult = {
+  admitted: number;
+  rejected: number;
+  /** VERIFIED applications that had no result set and were therefore rejected (admin should notice). */
+  verifiedWithoutResult: number;
+  emailsFailed: number;
+};
+
+/**
+ * The state machine's ANNOUNCE_REJECT from-set, used statically in SQL so an application that changes
+ * status between the pre-check and the batch (late webhook, cron) is still announced. VERIFIED + ADMIT
+ * rows are moved to ADMITTED first in the same batch, so only non-admitted VERIFIED remain.
+ */
+const ANNOUNCE_REJECT_FROM: ApplicationStatus[] = ['PENDING_PAYMENT', 'PAID', 'UNDER_REVIEW', 'RETURNED', 'VERIFIED'];
 
 /**
  * REVIEW → ANNOUNCED. VERIFIED + result ADMIT → ADMITTED (ANNOUNCE_ADMIT); every other submitted,
@@ -79,14 +92,13 @@ export async function announceRound(env: Pick<Env, 'DB' | 'NOTIFY_QUEUE'>, round
   const { results: candidates } = await env.DB.prepare(
     `SELECT status, result FROM applications WHERE round_id = ? AND status NOT IN (${NOT_ANNOUNCED.map(() => '?').join(',')})`,
   ).bind(roundId, ...NOT_ANNOUNCED).all<{ status: ApplicationStatus; result: string | null }>();
-  const rejectFromSet = new Set<ApplicationStatus>();
   for (const c of candidates) {
     const event = c.status === 'VERIFIED' && c.result === 'ADMIT' ? 'ANNOUNCE_ADMIT' : 'ANNOUNCE_REJECT';
     transition(c.status, event, SYSTEM); // throws TransitionError on an illegal move
-    if (event === 'ANNOUNCE_REJECT') rejectFromSet.add(c.status);
   }
-  // Only the statuses just validated; '' (matches nothing) keeps the SQL valid when there are none.
-  const rejectFrom = rejectFromSet.size > 0 ? [...rejectFromSet] : [''];
+  // The static set must stay legal for the state machine too (guards against a drifting copy).
+  for (const st of ANNOUNCE_REJECT_FROM) transition(st, 'ANNOUNCE_REJECT', SYSTEM);
+  const rejectFrom = ANNOUNCE_REJECT_FROM;
 
   const now = new Date().toISOString();
   const label = actorLabel(actor);
@@ -107,6 +119,9 @@ export async function announceRound(env: Pick<Env, 'DB' | 'NOTIFY_QUEUE'>, round
     ).bind(crypto.randomUUID(), label, roundId, JSON.stringify({ phase: 'REVIEW' }), JSON.stringify({ phase: 'ANNOUNCED' }), now),
     db.prepare(auditSelect('ANNOUNCE_ADMIT', 'ADMITTED', admitWhere)).bind(label, now, roundId, roundId),
     db.prepare(`UPDATE applications SET status = 'ADMITTED', updated_at = ? WHERE ${admitWhere}`).bind(now, roundId, roundId),
+    db.prepare(
+      `SELECT COUNT(*) AS n FROM applications WHERE round_id = ? AND status = 'VERIFIED' AND result IS NULL AND ${phaseIsAnnounced}`,
+    ).bind(roundId, roundId),
     db.prepare(auditSelect('ANNOUNCE_REJECT', 'REJECTED', rejectWhere)).bind(label, now, roundId, ...rejectFrom, roundId),
     db.prepare(`UPDATE applications SET status = 'REJECTED', updated_at = ? WHERE ${rejectWhere}`).bind(now, roundId, ...rejectFrom, roundId),
   ]);
@@ -118,7 +133,12 @@ export async function announceRound(env: Pick<Env, 'DB' | 'NOTIFY_QUEUE'>, round
      WHERE a.round_id = ? AND a.status IN ('ADMITTED', 'REJECTED')`,
   ).bind(roundId).all<{ email: string; code: string }>();
   const emailsFailed = await enqueueEmails(env, recipients.map((r) => announceEmail(r.email, r.code)));
-  return { admitted: res[3]?.meta.changes ?? 0, rejected: res[5]?.meta.changes ?? 0, emailsFailed };
+  return {
+    admitted: res[3]?.meta.changes ?? 0,
+    rejected: res[6]?.meta.changes ?? 0,
+    verifiedWithoutResult: Number((res[4]?.results[0] as { n?: number } | undefined)?.n ?? 0),
+    emailsFailed,
+  };
 }
 
 /**
