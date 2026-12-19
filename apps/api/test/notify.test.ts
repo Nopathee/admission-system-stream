@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { env, createExecutionContext, createMessageBatch, getQueueResult } from 'cloudflare:test';
 import './helpers';
 import worker from '../src/index';
-import { DevInboxMailer, enqueueEmail, handleDeadLetterBatch, handleNotifyBatch } from '../src/lib/notify';
+import { DevInboxMailer, enqueueEmail, handleDeadLetterBatch, handleNotifyBatch, maskEmail } from '../src/lib/notify';
 import { captureEnv, codeFrom, freshEmail, requestOtp } from './auth-helpers';
 import type { EmailMessage, Env } from '../src/env';
 
@@ -54,18 +54,31 @@ describe('notifications', () => {
     expect(result.explicitAcks).toHaveLength(0);
   });
 
-  it('handleDeadLetterBatch inserts dead_letters and acks', async () => {
-    const to = freshEmail();
-    const b = batch('notifications-dlq-test', [{ to, subject: 's', text: 't' }]);
+  it('handleDeadLetterBatch stores only subject + masked recipient (no body/code/full address) and acks', async () => {
+    const to = `alice${crypto.randomUUID().slice(0, 8)}@gmail.com`;
+    const text = 'รหัสเข้าสู่ระบบของคุณคือ 482913\nรหัสนี้จะหมดอายุใน 5 นาที';
+    const b = batch('notifications-dlq-test', [{ to, subject: 'รหัสเข้าสู่ระบบรับสมัคร', text }]);
     const ctx = createExecutionContext();
     await handleDeadLetterBatch(b, E);
     const result = await getQueueResult(b, ctx);
     expect(result.explicitAcks).toHaveLength(1);
-    const row = await env.DB.prepare('SELECT queue, payload FROM dead_letters WHERE payload LIKE ?').bind(`%${to}%`).first<{
-      queue: string; payload: string;
-    }>();
-    expect(row!.queue).toBe('notifications-dlq-test');
-    expect(JSON.parse(row!.payload)).toEqual({ to, subject: 's', text: 't' });
+    const { results } = await env.DB.prepare('SELECT * FROM dead_letters WHERE queue = ?').bind('notifications-dlq-test').all<
+      Record<string, unknown>
+    >();
+    const row = results.find((r) => String(r.payload).includes('รหัสเข้าสู่ระบบรับสมัคร'))!;
+    expect(row).toBeTruthy();
+    expect(JSON.parse(String(row.payload))).toEqual({ subject: 'รหัสเข้าสู่ระบบรับสมัคร', to: 'a***@gmail.com' });
+    expect(row.created_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    const dump = JSON.stringify(row);
+    expect(dump).not.toContain('482913');
+    expect(dump).not.toContain(to);
+    expect(dump).not.toContain('หมดอายุ');
+  });
+
+  it('maskEmail keeps first char of local part and the full domain', () => {
+    expect(maskEmail('alice@gmail.com')).toBe('a***@gmail.com');
+    expect(maskEmail('b@x.co.th')).toBe('b***@x.co.th');
+    expect(maskEmail('no-at-sign')).toBe('***');
   });
 
   it('default export queue() dispatches by queue name', async () => {
@@ -77,7 +90,7 @@ describe('notifications', () => {
     await worker.queue(b2, E);
     expect(await inboxFor(to1)).toHaveLength(1);
     expect(await inboxFor(to2)).toHaveLength(0);
-    const dl = await env.DB.prepare('SELECT COUNT(*) AS n FROM dead_letters WHERE payload LIKE ?').bind(`%${to2}%`).first<{ n: number }>();
+    const dl = await env.DB.prepare('SELECT COUNT(*) AS n FROM dead_letters WHERE payload LIKE ?').bind(`%${maskEmail(to2)}%`).first<{ n: number }>();
     expect(dl!.n).toBe(1);
   });
 

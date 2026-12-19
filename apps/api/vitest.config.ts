@@ -11,6 +11,8 @@ export default defineConfig(async () => {
         miniflare: {
           bindings: {
             TEST_MIGRATIONS: migrations,
+            // Only the test runner gets 'test' (enables the Turnstile `test-pass` shortcut); wrangler.jsonc defaults to 'development'.
+            ENVIRONMENT: 'test',
             PII_KEY: 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=',
             HASH_PEPPER: 'test-pepper',
             WEBHOOK_SECRET: 'test-webhook-secret',

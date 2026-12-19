@@ -9,7 +9,7 @@ export interface Env {
   OTP_RATE: RateLimit;
   MOCK_BANK: Fetcher;
 
-  ENVIRONMENT: 'test' | 'staging' | 'production';
+  ENVIRONMENT: 'development' | 'test' | 'staging' | 'production';
   WEB_ORIGIN: string;
   ADMIN_ORIGIN: string;
   DEMO_MODE: 'true' | 'false';

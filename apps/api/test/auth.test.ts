@@ -287,6 +287,16 @@ describe('verifyTurnstile', () => {
     expect(f).toHaveBeenCalledTimes(2);
   });
 
+  it('ENVIRONMENT=development: test-pass is rejected when siteverify says no', async () => {
+    const f = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ success: false }));
+    expect(await verifyTurnstile({ ...env, ENVIRONMENT: 'development' } as Env, 'test-pass', '1.2.3.4')).toBe(false);
+    expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  it('test runs with ENVIRONMENT=test from vitest bindings', () => {
+    expect(env.ENVIRONMENT).toBe('test');
+  });
+
   it('siteverify network failure → false', async () => {
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('down'));
     expect(await verifyTurnstile({ ...env, ENVIRONMENT: 'staging' } as Env, 'x', '1.2.3.4')).toBe(false);

@@ -36,12 +36,22 @@ export async function handleNotifyBatch(batch: MessageBatch<EmailMessage>, env: 
   }
 }
 
-/** DLQ consumer: persist each dead message so the dashboard can count/inspect them. */
+/** `alice@gmail.com` → `a***@gmail.com` (first char of local part + full domain). */
+export function maskEmail(email: string): string {
+  const at = email.lastIndexOf('@');
+  if (at < 1) return '***';
+  return `${email[0]}***@${email.slice(at + 1)}`;
+}
+
+/**
+ * DLQ consumer: persist each dead message so the dashboard can count/inspect them.
+ * Stores only `{subject, to: masked}` + time — never the body (may hold an OTP) or the full address.
+ */
 export async function handleDeadLetterBatch(batch: MessageBatch<EmailMessage>, env: Env): Promise<void> {
   for (const m of batch.messages) {
     try {
       await env.DB.prepare('INSERT INTO dead_letters (id, queue, payload, created_at) VALUES (?, ?, ?, ?)')
-        .bind(crypto.randomUUID(), batch.queue, JSON.stringify(m.body), new Date().toISOString())
+        .bind(crypto.randomUUID(), batch.queue, JSON.stringify({ subject: m.body.subject, to: maskEmail(m.body.to) }), new Date().toISOString())
         .run();
       metric(env, 'queue_dead_letter', { label: batch.queue });
       m.ack();

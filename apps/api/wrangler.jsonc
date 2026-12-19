@@ -9,7 +9,7 @@
   "triggers": { "crons": ["* * * * *"] },
 
   "vars": {
-    "ENVIRONMENT": "test",
+    "ENVIRONMENT": "development",
     "WEB_ORIGIN": "http://localhost:5173",
     "ADMIN_ORIGIN": "http://localhost:5174",
     "DEMO_MODE": "true",
