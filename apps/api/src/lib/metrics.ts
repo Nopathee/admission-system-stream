@@ -10,6 +10,8 @@ export type MetricEvent =
   | 'payment_paid'
   | 'payment_expired'
   | 'payment_duplicate'
+  | 'payment_failed'
+  | 'payment_amount_mismatch'
   | 'webhook_rejected'
   | 'queue_dead_letter'
   | 'cron_run';

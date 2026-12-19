@@ -9,6 +9,8 @@ import { publicRoutes } from './routes/public';
 import { applicationRoutes } from './routes/applications';
 import { documentRoutes } from './routes/documents';
 import { paymentRoutes } from './routes/payments';
+import { webhookRoutes } from './routes/webhooks';
+import { runScheduled } from './cron/index';
 import { originCheck } from './middleware/origin-check';
 import { handleDeadLetterBatch, handleNotifyBatch } from './lib/notify';
 
@@ -26,11 +28,13 @@ app.route('/api', publicRoutes);
 app.route('/api', applicationRoutes);
 app.route('/api', documentRoutes);
 app.route('/api', paymentRoutes);
+app.route('/api', webhookRoutes);
 
 export default {
   fetch: app.fetch,
-  // Filled in by a later task (cron: Task 9).
-  async scheduled(): Promise<void> {},
+  async scheduled(controller, env, ctx): Promise<void> {
+    ctx.waitUntil(runScheduled(controller, env));
+  },
   async queue(batch, env): Promise<void> {
     // DLQ names start with "notifications-dlq", so test that prefix first.
     if (batch.queue.startsWith('notifications-dlq')) return handleDeadLetterBatch(batch, env);

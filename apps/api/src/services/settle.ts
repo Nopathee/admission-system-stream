@@ -1,0 +1,210 @@
+import { formatBaht, transition } from '@adm/shared';
+import type { Actor, WebhookEvent } from '@adm/shared';
+import type { Env } from '../env';
+import { actorLabel } from '../lib/audit';
+import { metric } from '../lib/metrics';
+import { enqueueEmail } from '../lib/notify';
+
+export type SettleOutcome = 'PAID' | 'DUPLICATE' | 'FAILED' | 'IGNORED' | 'AMOUNT_MISMATCH';
+
+/** A charge result from either a signed webhook or a reconcile `getCharge`. */
+export type SettleInput =
+  | WebhookEvent
+  | {
+      source: 'reconcile';
+      type: WebhookEvent['type'];
+      paymentRef: string;
+      providerRef: string;
+      amountSatang: number;
+    };
+
+type SettleEnv = Pick<Env, 'DB' | 'NOTIFY_QUEUE' | 'METRICS' | 'ENVIRONMENT'>;
+
+type PaymentRow = {
+  id: string;
+  ref: string;
+  application_id: string;
+  amount_satang: number;
+  status: string;
+  provider_ref: string | null;
+};
+
+const SYSTEM: Actor = { kind: 'system' };
+/** Payment states a successful charge may settle (EXPIRED: money arrived after the QR lapsed — keep it). */
+const SETTLEABLE = ['PENDING', 'EXPIRED'];
+
+/**
+ * Inserts an alert unless an identical one is still open (replays and the per-minute reconcile must
+ * not pile up copies). Messages carry refs and amounts only — no PII. `guarded`: only if the previous
+ * statement in the batch changed a row.
+ */
+function alertStmt(db: D1Database, kind: string, message: string, now: string, guarded: boolean): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO alerts (id, kind, message, created_at) SELECT ?, ?, ?, ?
+       WHERE ${guarded ? 'changes() > 0 AND ' : ''}NOT EXISTS (SELECT 1 FROM alerts WHERE kind = ? AND message = ? AND resolved_at IS NULL)`,
+    )
+    .bind(crypto.randomUUID(), kind, message, now, kind, message);
+}
+
+function log(msg: string, fields: Record<string, unknown>): void {
+  // Refs and ids only — never emails, names or national ids.
+  console.log(JSON.stringify({ level: 'info', msg, ...fields }));
+}
+
+/**
+ * Applies a charge result to its payment and application. Idempotent: replaying the same result
+ * after it was applied changes nothing and sends nothing (status guards in every WHERE clause).
+ * Accepted regardless of round phase — the money already moved.
+ */
+export async function settlePayment(env: SettleEnv, ev: SettleInput): Promise<SettleOutcome> {
+  // A lost race (another delivery changed the row between our read and write) is re-evaluated.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const r = await settleOnce(env, ev);
+    if (r !== 'RACE') return r;
+  }
+  log('settle_race_unresolved', { paymentRef: ev.paymentRef });
+  return 'IGNORED';
+}
+
+async function settleOnce(env: SettleEnv, ev: SettleInput): Promise<SettleOutcome | 'RACE'> {
+  const db = env.DB;
+  const now = new Date().toISOString();
+  const source = 'source' in ev ? ev.source : 'webhook';
+
+  const pay = await db
+    .prepare('SELECT id, ref, application_id, amount_satang, status, provider_ref FROM payments WHERE ref = ?')
+    .bind(ev.paymentRef)
+    .first<PaymentRow>();
+
+  if (!pay || pay.provider_ref !== ev.providerRef) {
+    if (ev.type === 'charge.succeeded') {
+      // e.g. an orphan charge from a lost create race: money arrived with nothing to credit.
+      await alertStmt(
+        db,
+        'UNMATCHED_PAYMENT',
+        `charge.succeeded with no matching payment: paymentRef=${ev.paymentRef} providerRef=${ev.providerRef} amountSatang=${ev.amountSatang}`,
+        now,
+        false,
+      ).run();
+    }
+    log('payment_unmatched', { source, type: ev.type, paymentRef: ev.paymentRef, providerRef: ev.providerRef });
+    return 'IGNORED';
+  }
+
+  if (pay.amount_satang !== ev.amountSatang) {
+    await alertStmt(
+      db,
+      'AMOUNT_MISMATCH',
+      `${ev.type} amount mismatch: paymentRef=${pay.ref} providerRef=${ev.providerRef} expectedSatang=${pay.amount_satang} receivedSatang=${ev.amountSatang}`,
+      now,
+      false,
+    ).run();
+    metric(env, 'payment_amount_mismatch', { label: source });
+    log('payment_amount_mismatch', { source, paymentRef: pay.ref });
+    return 'AMOUNT_MISMATCH';
+  }
+
+  if (ev.type === 'charge.failed') {
+    if (pay.status !== 'PENDING') return 'IGNORED';
+    const r = await db
+      .prepare(`UPDATE payments SET status = 'FAILED' WHERE id = ? AND status = 'PENDING'`)
+      .bind(pay.id)
+      .run();
+    if (r.meta.changes === 0) return 'RACE';
+    metric(env, 'payment_failed', { label: source });
+    return 'FAILED';
+  }
+
+  // charge.succeeded
+  if (pay.status === 'PAID') return 'PAID'; // already applied (replay)
+  if (pay.status === 'DUPLICATE') return 'DUPLICATE'; // already flagged for refund (replay)
+  if (!SETTLEABLE.includes(pay.status)) {
+    // FAILED at the gateway earlier yet now succeeded: cannot happen with mock-bank (one terminal
+    // state per charge); never credit silently — surface it to staff.
+    await alertStmt(
+      db,
+      'UNMATCHED_PAYMENT',
+      `charge.succeeded for payment in status ${pay.status}: paymentRef=${pay.ref} providerRef=${ev.providerRef} amountSatang=${ev.amountSatang}`,
+      now,
+      false,
+    ).run();
+    return 'IGNORED';
+  }
+
+  const app = await db
+    .prepare('SELECT a.id, a.code, a.status, ap.email FROM applications a JOIN applicants ap ON ap.id = a.applicant_id WHERE a.id = ?')
+    .bind(pay.application_id)
+    .first<{ id: string; code: string; status: string; email: string }>();
+
+  if (!app || app.status !== 'PENDING_PAYMENT') {
+    // Application already paid (by another payment) or moved on: this money needs a refund.
+    const [upd] = await db.batch([
+      db
+        .prepare(
+          `UPDATE payments SET status = 'DUPLICATE', paid_at = ?
+           WHERE id = ? AND status IN ('PENDING','EXPIRED')
+             AND NOT EXISTS (SELECT 1 FROM applications WHERE id = ? AND status = 'PENDING_PAYMENT')`,
+        )
+        .bind(now, pay.id, pay.application_id),
+      alertStmt(
+        db,
+        'DUPLICATE_PAYMENT',
+        `duplicate payment needs refund: paymentRef=${pay.ref} providerRef=${ev.providerRef} amountSatang=${ev.amountSatang}`,
+        now,
+        true,
+      ),
+    ]);
+    if (!upd || upd.meta.changes === 0) return 'RACE';
+    metric(env, 'payment_duplicate', { label: source });
+    log('payment_duplicate', { source, paymentRef: pay.ref });
+    return 'DUPLICATE';
+  }
+
+  // Validate both hops with the shared state machine; persist them in one transaction.
+  const paid = transition('PENDING_PAYMENT', 'PAYMENT_CONFIRMED', SYSTEM);
+  const review = transition(paid, 'BEGIN_REVIEW', SYSTEM);
+  const audit = (action: string, before: string, after: string) =>
+    db
+      .prepare(
+        `INSERT INTO audit_logs (id, actor, action, entity, entity_id, before, after, created_at)
+         SELECT ?, ?, ?, 'application', ?, ?, ?, ? WHERE changes() > 0`,
+      )
+      .bind(
+        crypto.randomUUID(), actorLabel(SYSTEM), action, app.id,
+        JSON.stringify({ status: before }), JSON.stringify({ status: after }), now,
+      );
+  // Each statement after the first runs only if the previous one changed a row (changes() > 0),
+  // so either all four land or none does; the batch is one D1 transaction.
+  const [payUpd] = await db.batch([
+    db
+      .prepare(
+        `UPDATE payments SET status = 'PAID', paid_at = ?
+         WHERE id = ? AND status IN ('PENDING','EXPIRED')
+           AND EXISTS (SELECT 1 FROM applications WHERE id = ? AND status = 'PENDING_PAYMENT')`,
+      )
+      .bind(now, pay.id, app.id),
+    db
+      .prepare(`UPDATE applications SET status = ?, updated_at = ? WHERE id = ? AND status = 'PENDING_PAYMENT' AND changes() > 0`)
+      .bind(review, now, app.id),
+    audit('PAYMENT_CONFIRMED', 'PENDING_PAYMENT', paid),
+    audit('BEGIN_REVIEW', paid, review),
+  ]);
+  if (!payUpd || payUpd.meta.changes === 0) return 'RACE';
+
+  metric(env, 'payment_paid', { label: source });
+  try {
+    await enqueueEmail(env, {
+      to: app.email,
+      subject: `ใบเสร็จค่าสมัคร ${app.code}`,
+      text:
+        `ได้รับชำระค่าสมัครสำหรับใบสมัคร ${app.code} จำนวน ${formatBaht(pay.amount_satang)} บาท เรียบร้อยแล้ว\n` +
+        `เลขอ้างอิงการชำระเงิน: ${pay.ref}\n` +
+        `ใบสมัครของคุณอยู่ระหว่างการตรวจสอบ`,
+    });
+  } catch (err) {
+    // The payment is settled; a lost receipt must not fail the webhook (a retry would not resend it).
+    console.error(JSON.stringify({ level: 'error', msg: 'receipt_enqueue_failed', paymentRef: pay.ref, errorName: (err as Error).name }));
+  }
+  return 'PAID';
+}

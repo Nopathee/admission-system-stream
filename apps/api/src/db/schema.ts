@@ -79,7 +79,12 @@ export const payments = sqliteTable(
   createdAt: text('created_at').notNull(),
 },
   // At most one PENDING payment per application: guards double-click / concurrent creates.
-  (t) => [uniqueIndex('payments_one_pending_per_app').on(t.applicationId).where(sql`${t.status} = 'PENDING'`)],
+  (t) => [
+    uniqueIndex('payments_one_pending_per_app').on(t.applicationId).where(sql`${t.status} = 'PENDING'`),
+    // Cron: expirePayments (status, expires_at) and reconcilePayments (status, created_at).
+    index('payments_status_expires_at_idx').on(t.status, t.expiresAt),
+    index('payments_status_created_at_idx').on(t.status, t.createdAt),
+  ],
 );
 
 export const webhookEvents = sqliteTable('webhook_events', {
