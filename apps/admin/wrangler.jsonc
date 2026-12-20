@@ -5,6 +5,9 @@
   "compatibility_date": "2026-08-01",
   "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
+  // Access protects the admission-admin(-env).<sub>.workers.dev hostname only; version preview URLs would
+  // serve the SPA outside Access (the api still demands a valid Access JWT, but keep them off anyway).
+  "preview_urls": false,
 
   // The whole Worker (*.workers.dev) sits behind Cloudflare Access (GitHub IdP); Access adds
   // Cf-Access-Jwt-Assertion, which the Worker forwards to the api unchanged.

@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite build --mode development && wrangler dev -c wrangler.jsonc -c ../api/wrangler.jsonc",
+    "dev": "vite build --mode development && wrangler dev --inspector-port 9232",
     "build": "vite build",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.worker.json",
     "test": "vitest run"

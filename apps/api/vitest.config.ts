@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { defineConfig } from 'vitest/config';
 import { cloudflareTest, readD1Migrations } from '@cloudflare/vitest-pool-workers';
@@ -18,6 +19,8 @@ export default defineConfig(async () => {
         miniflare: {
           bindings: {
             TEST_MIGRATIONS: migrations,
+            // scripts/seed.ts input, so test/seed.test.ts can run the generated seed against a real D1.
+            TEST_SEED_PROGRAMS_SQL: readFileSync(path.join(import.meta.dirname, 'seed', 'programs.sql'), 'utf8'),
             // Only the test runner gets 'test' (enables the Turnstile `test-pass` shortcut); wrangler.jsonc defaults to 'development'.
             ENVIRONMENT: 'test',
             PII_KEY: 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=',

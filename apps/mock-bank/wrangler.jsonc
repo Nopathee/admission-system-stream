@@ -26,10 +26,10 @@
       "vars": {
         "ENVIRONMENT": "staging",
         "BILLER_ID": "010556999999901",
-        "WEBHOOK_URL": "<fill-in>"
+        "WEBHOOK_URL": "<fill-in: https://admission-web-staging.<workers-subdomain>.workers.dev/api/webhooks/mock-bank>"
       },
       "d1_databases": [
-        { "binding": "DB", "database_name": "admission-bank-staging", "database_id": "<fill-in>", "migrations_dir": "migrations" }
+        { "binding": "DB", "database_name": "admission-bank-staging", "database_id": "<fill-in: id from `wrangler d1 create admission-bank-staging`>", "migrations_dir": "migrations" }
       ],
       "queues": {
         "producers": [{ "binding": "WEBHOOK_JOBS", "queue": "webhook-jobs-staging" }],
@@ -41,10 +41,10 @@
       "vars": {
         "ENVIRONMENT": "production",
         "BILLER_ID": "010556999999901",
-        "WEBHOOK_URL": "<fill-in>"
+        "WEBHOOK_URL": "<fill-in: https://admission-web-production.<workers-subdomain>.workers.dev/api/webhooks/mock-bank>"
       },
       "d1_databases": [
-        { "binding": "DB", "database_name": "admission-bank-production", "database_id": "<fill-in>", "migrations_dir": "migrations" }
+        { "binding": "DB", "database_name": "admission-bank-production", "database_id": "<fill-in: id from `wrangler d1 create admission-bank-production`>", "migrations_dir": "migrations" }
       ],
       "queues": {
         "producers": [{ "binding": "WEBHOOK_JOBS", "queue": "webhook-jobs-production" }],

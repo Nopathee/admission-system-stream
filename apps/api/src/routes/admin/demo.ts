@@ -2,13 +2,13 @@ import { Hono } from 'hono';
 import type { AppEnv } from '../../env';
 import { writeAudit } from '../../lib/audit';
 import { getRound } from '../../services/rounds';
+import { DEMO_ROUND_NAME, demoRoundTimes } from '../../services/demo-round';
 import { demoOnly, staffActorOf } from './common';
 
 /** Demo controls (DEMO_MODE === 'true' only). Mounted under /api/admin behind staffAuth('admin'). */
 export const adminDemoRoutes = new Hono<AppEnv>();
 
-export const DEMO_ROUND_NAME = 'รอบทดสอบ (Demo)';
-const MINUTE = 60_000;
+export { DEMO_ROUND_NAME };
 /** R2 list returns ≤ 1000 keys and delete takes ≤ 1000 keys: 2 subrequests per page. */
 const R2_PAGE = 1000;
 /**
@@ -26,13 +26,7 @@ adminDemoRoutes.post('/demo/reset', demoOnly, async (c) => {
   const db = c.env.DB;
   const now = Date.now();
   const id = crypto.randomUUID();
-  const round = {
-    name: DEMO_ROUND_NAME,
-    opensAt: new Date(now).toISOString(),
-    closesAt: new Date(now + 60 * MINUTE).toISOString(),
-    announceAt: new Date(now + 60 * MINUTE).toISOString(),
-    confirmDeadline: new Date(now + 24 * 60 * MINUTE).toISOString(),
-  };
+  const round = { name: DEMO_ROUND_NAME, ...demoRoundTimes(now) };
   // One atomic batch: wipe applicant data, retire any active round (one active round at a time), open the demo round.
   await db.batch([
     ...WIPE.map((t) => db.prepare(`DELETE FROM ${t}`)),

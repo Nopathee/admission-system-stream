@@ -1,0 +1,120 @@
+name: Deploy
+
+# push to main        → checks → job "staging"    (GitHub environment "staging")
+# Run workflow (main) → checks → job "production" (GitHub environment "production": add a required reviewer in
+#                                                  Settings → Environments, so a person approves every run)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two deploys of the same environment at once, and never cancel one halfway (migrations).
+concurrency:
+  group: deploy-${{ github.event_name == 'workflow_dispatch' && 'production' || 'staging' }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  staging:
+    needs: checks
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: staging
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Refuse to deploy with unfilled wrangler.jsonc values
+        run: node --experimental-strip-types scripts/check-env-config.ts staging
+
+      - name: D1 migrations (api)
+        run: pnpm --filter @adm/api exec wrangler d1 migrations apply admission-staging --remote --env staging
+      - name: D1 migrations (mock-bank)
+        run: pnpm --filter @adm/mock-bank exec wrangler d1 migrations apply admission-bank-staging --remote --env staging
+
+      # Order: api first (web/admin bind to it), then mock-bank, then the two front doors.
+      - name: Deploy api
+        run: pnpm --filter @adm/api exec wrangler deploy --env staging
+      - name: Deploy mock-bank
+        run: pnpm --filter @adm/mock-bank exec wrangler deploy --env staging
+
+      - name: Build web
+        env:
+          VITE_TURNSTILE_SITE_KEY: ${{ vars.VITE_TURNSTILE_SITE_KEY }}
+          VITE_MOCK_BANK_URL: ${{ vars.VITE_MOCK_BANK_URL }}
+        run: |
+          test -n "$VITE_TURNSTILE_SITE_KEY" || { echo "::error::environment variable VITE_TURNSTILE_SITE_KEY is not set for staging"; exit 1; }
+          test -n "$VITE_MOCK_BANK_URL" || { echo "::error::environment variable VITE_MOCK_BANK_URL is not set for staging"; exit 1; }
+          pnpm --filter @adm/web build
+      - name: Deploy web
+        run: pnpm --filter @adm/web exec wrangler deploy --env staging
+
+      - name: Build admin
+        run: pnpm --filter @adm/admin build
+      - name: Deploy admin
+        run: pnpm --filter @adm/admin exec wrangler deploy --env staging
+
+  production:
+    needs: checks
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Refuse to deploy with unfilled wrangler.jsonc values
+        run: node --experimental-strip-types scripts/check-env-config.ts production
+
+      - name: D1 migrations (api)
+        run: pnpm --filter @adm/api exec wrangler d1 migrations apply admission-production --remote --env production
+      - name: D1 migrations (mock-bank)
+        run: pnpm --filter @adm/mock-bank exec wrangler d1 migrations apply admission-bank-production --remote --env production
+
+      - name: Deploy api
+        run: pnpm --filter @adm/api exec wrangler deploy --env production
+      - name: Deploy mock-bank
+        run: pnpm --filter @adm/mock-bank exec wrangler deploy --env production
+
+      - name: Build web
+        env:
+          VITE_TURNSTILE_SITE_KEY: ${{ vars.VITE_TURNSTILE_SITE_KEY }}
+          VITE_MOCK_BANK_URL: ${{ vars.VITE_MOCK_BANK_URL }}
+        run: |
+          test -n "$VITE_TURNSTILE_SITE_KEY" || { echo "::error::environment variable VITE_TURNSTILE_SITE_KEY is not set for production"; exit 1; }
+          test -n "$VITE_MOCK_BANK_URL" || { echo "::error::environment variable VITE_MOCK_BANK_URL is not set for production"; exit 1; }
+          pnpm --filter @adm/web build
+      - name: Deploy web
+        run: pnpm --filter @adm/web exec wrangler deploy --env production
+
+      - name: Build admin
+        run: pnpm --filter @adm/admin build
+      - name: Deploy admin
+        run: pnpm --filter @adm/admin exec wrangler deploy --env production
