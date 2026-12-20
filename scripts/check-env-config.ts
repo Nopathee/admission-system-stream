@@ -3,6 +3,12 @@
 // (wrangler would happily deploy a placeholder ALERT_EMAIL or ACCESS_AUD).
 //
 //   node scripts/check-env-config.ts staging
+//
+// Parser limits (deliberately tiny, no JSONC dependency):
+// - only whole-line `//` comments are stripped; a `//` comment after a value on the same line breaks it
+// - no `/* … */` block comments
+// - no trailing commas
+// The files fail to parse (and the script exits non-zero) if any of these appear, so the limits fail safe.
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 

@@ -115,6 +115,11 @@ pnpm dev                                                       # starts all four
 `pnpm dev` runs **four separate `wrangler dev` processes**. They find each other through wrangler's local dev
 registry, so the service bindings show `[connected]`.
 
+**web and admin need the api process running.** They reach it only through the dev registry. If you start web
+or admin on its own (for example `pnpm --filter @adm/web dev`), the binding shows `[not connected]` and every
+`/api/*` request fails. Start everything with `pnpm dev`. If you need separate terminals, start the api
+(`pnpm --filter @adm/api dev`) first. The mock-bank must be running for payments.
+
 | Worker | URL | Notes |
 |---|---|---|
 | api | http://localhost:8787 | Local only. Deployed, it has no URL. Started with `--test-scheduled` |

@@ -61,6 +61,16 @@ and the CI/CD pipeline. Paths are relative to the repo root. Tests named here ex
 | E3 | Paying an old, unused QR after the application is already paid | When a payment succeeds, its sibling PENDING or EXPIRED charges are cancelled at the bank (mock-bank `POST /charges/:ref/cancel`), so a later pay attempt gets 409. The cron retries cancels that failed. | `apps/api/src/services/cancel-siblings.ts`, `apps/mock-bank/src/index.ts`, test `apps/api/test/cancel-siblings.test.ts` |
 | E4 | The deploy pipeline as an attack path | Workflows have `contents: read` only. Production deploys need the `production` environment with required reviewers and run only from `main`. A placeholder check stops half-configured deploys. | `.github/workflows/deploy.yml`, `scripts/check-env-config.ts` |
 
+## Preview URLs
+
+`preview_urls: false` is set only on **admin** (Access covers the main workers.dev hostname, not version
+preview hostnames) and **api** (no public URL at all). Preview URLs are left at the default (on) for:
+
+- **web**: public by design. A preview URL exposes nothing beyond the main site. The api still enforces
+  `WEB_ORIGIN` on mutations, so a preview origin cannot change data.
+- **mock-bank**: its charge API needs the bearer `API_KEY`. The pay and replay buttons need a same-origin
+  `Origin`, and it holds no real money or PII.
+
 ## Known residual risks (accepted for the demo)
 
 - A new OTP request resets that email's attempt budget. The hourly per-email and per-IP limits bound this.
