@@ -46,7 +46,17 @@ describe('staff auth (Cloudflare Access JWT)', () => {
     const { env: e } = captureEnv();
     const res = await staffFetch(e, 'Reviewer@UNI.test', 'GET', '/api/admin/me');
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ email: REVIEWER, role: 'reviewer' });
+    expect(await res.json()).toEqual({ email: REVIEWER, role: 'reviewer', demoMode: true });
+  });
+
+  it('/me reports demoMode only when DEMO_MODE is exactly "true" (the admin SPA shows demo buttons from it)', async () => {
+    const { env: e } = captureEnv();
+    for (const v of ['false', 'TRUE', '1', '']) {
+      const res = await staffFetch({ ...e, DEMO_MODE: v } as typeof e, ADMIN_EMAIL, 'GET', '/api/admin/me');
+      expect(((await res.json()) as Json).demoMode, v).toBe(false);
+    }
+    const on = await staffFetch({ ...e, DEMO_MODE: 'true' }, ADMIN_EMAIL, 'GET', '/api/admin/me');
+    expect(await on.json()).toEqual({ email: ADMIN_EMAIL, role: 'admin', demoMode: true });
   });
 
   it('reviewer calling admin routes → 403; admin → allowed', async () => {

@@ -20,7 +20,8 @@ for (const p of ['/rounds', '/rounds/*', '/programs', '/programs/*', '/audit', '
   adminRoutes.use(p, staffAuth('admin'));
 }
 
-adminRoutes.get('/me', (c) => c.json(c.get('staff')));
+// demoMode lets the admin SPA show the demo buttons; the demo routes themselves still enforce DEMO_MODE.
+adminRoutes.get('/me', (c) => c.json({ ...c.get('staff'), demoMode: c.env.DEMO_MODE === 'true' }));
 adminRoutes.route('/', adminApplicationRoutes);
 adminRoutes.route('/', adminRoundRoutes);
 adminRoutes.route('/', adminProgramRoutes);
