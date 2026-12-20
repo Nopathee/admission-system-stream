@@ -207,7 +207,7 @@ async function settleOnce(env: SettleEnv, ev: SettleInput): Promise<SettleOutcom
   if (!payUpd || payUpd.meta.changes === 0) return 'RACE';
 
   metric(env, 'payment_paid', { label: source });
-  // A failed enqueue leaves receipt_sent_at NULL; the cron re-sends it (resendReceipts).
+  // A failed enqueue leaves receipt_sent_at NULL; the cron re-sends it (reconcilePayments step 1, receipt retry, cron/index.ts).
   await sendReceipt(env, { paymentId: pay.id, ref: pay.ref, amountSatang: pay.amount_satang, code: app.code, email: app.email });
   return 'PAID';
 }
