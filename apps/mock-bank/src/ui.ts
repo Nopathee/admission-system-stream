@@ -7,13 +7,16 @@ export function esc(v: unknown): string {
 
 const STATUS_TH: Record<ChargeRow['status'], string> = { PENDING: 'รอชำระ', SUCCEEDED: 'จ่ายสำเร็จแล้ว', FAILED: 'จ่ายไม่สำเร็จ', CANCELLED: 'ยกเลิกแล้ว' };
 
+/** The UI's only stylesheet, inlined; the CSP allows exactly this text by its SHA-256 hash (security-headers.ts). */
+export const STYLE = `body{font-family:system-ui,sans-serif;margin:0;background:#f4f6f8;color:#1a2330}header{background:#0b3d91;color:#fff;padding:12px 20px}
+header a{color:#fff;margin-right:16px}main{padding:20px;max-width:1100px;margin:auto}table{width:100%;border-collapse:collapse;background:#fff}
+th,td{padding:8px;border-bottom:1px solid #dde3ea;text-align:left;font-size:14px}.btn{padding:4px 10px;border:0;border-radius:4px;color:#fff;cursor:pointer;margin:2px 0}
+.ok{background:#1b8a3a}.no{background:#c0392b}.alt{background:#555}.exp{color:#c0392b;font-weight:600}textarea{width:100%;height:100px}form{display:inline}.muted{color:#667}`;
+
 function layout(title: string, body: string): string {
   return `<!doctype html><html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${esc(title)}</title>
-<style>body{font-family:system-ui,sans-serif;margin:0;background:#f4f6f8;color:#1a2330}header{background:#0b3d91;color:#fff;padding:12px 20px}
-header a{color:#fff;margin-right:16px}main{padding:20px;max-width:1100px;margin:auto}table{width:100%;border-collapse:collapse;background:#fff}
-th,td{padding:8px;border-bottom:1px solid #dde3ea;text-align:left;font-size:14px}.btn{padding:4px 10px;border:0;border-radius:4px;color:#fff;cursor:pointer;margin:2px 0}
-.ok{background:#1b8a3a}.no{background:#c0392b}.alt{background:#555}.exp{color:#c0392b;font-weight:600}textarea{width:100%;height:100px}form{display:inline}.muted{color:#667}</style></head>
+<style>${STYLE}</style></head>
 <body><header><strong>ธนาคารจำลอง (Mock Bank)</strong> &nbsp; <a href="/">รายการเรียกเก็บเงิน</a><a href="/pay">สแกน/วาง QR</a></header><main>${body}</main></body></html>`;
 }
 

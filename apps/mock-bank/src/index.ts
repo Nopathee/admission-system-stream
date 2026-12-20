@@ -2,8 +2,17 @@ import { Hono } from 'hono';
 import { buildBillPaymentPayload, parseBillPaymentPayload, signWebhook, type WebhookEvent } from '@adm/shared';
 import type { ChargeRow, Env, WebhookJob } from './env';
 import { renderIndex, renderPay } from './ui';
+import { htmlSecurityHeaders } from './security-headers';
 
 const app = new Hono<{ Bindings: Env }>();
+
+// Every HTML page (the customer UI) gets the CSP and anti-framing headers.
+app.use('*', async (c, next) => {
+  await next();
+  if ((c.res.headers.get('content-type') ?? '').startsWith('text/html')) {
+    for (const [k, v] of Object.entries(await htmlSecurityHeaders())) c.res.headers.set(k, v);
+  }
+});
 
 const ALNUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 function randomAlnum(len: number): string {

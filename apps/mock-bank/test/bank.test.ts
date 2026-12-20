@@ -304,4 +304,31 @@ describe('UI', () => {
     const bad = await (await req('/pay?payload=garbage')).text();
     expect(bad).toContain('QR');
   });
+
+  it('HTML pages send security headers; the CSP allows the inline <style> by its exact hash, no unsafe-inline, no script', async () => {
+    for (const path of ['/', '/pay', '/pay?payload=garbage']) {
+      const res = await req(path);
+      expect(res.headers.get('content-type')).toContain('text/html');
+      const html = await res.text();
+      expect(html).not.toMatch(/<script/i);
+      expect(html).not.toMatch(/\sstyle=/i); // no inline style attributes (a hash would not cover them)
+      const styles = [...html.matchAll(/<style>([\s\S]*?)<\/style>/g)].map((m) => m[1]!);
+      expect(styles).toHaveLength(1);
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(styles[0]!)));
+      const hash = `'sha256-${btoa(String.fromCharCode(...digest))}'`;
+      const csp = res.headers.get('content-security-policy') ?? '';
+      const directives = Object.fromEntries(csp.split(';').map((d) => d.trim().split(/\s+/)).map(([k, ...v]) => [k, v.join(' ')]));
+      expect(directives['default-src']).toBe("'self'");
+      expect(directives['style-src']).toBe(hash);
+      expect(directives['script-src']).toBe("'none'");
+      expect(directives['form-action']).toBe("'self'");
+      expect(directives['frame-ancestors']).toBe("'none'");
+      expect(directives['base-uri']).toBe("'none'");
+      expect(directives['object-src']).toBe("'none'");
+      expect(csp).not.toContain('unsafe-inline');
+      expect(res.headers.get('x-frame-options')).toBe('DENY');
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(res.headers.get('referrer-policy')).toBe('no-referrer');
+    }
+  });
 });
