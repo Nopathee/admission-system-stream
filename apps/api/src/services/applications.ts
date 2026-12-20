@@ -117,6 +117,7 @@ export async function applicationView(env: Pick<Env, 'DB' | 'PII_KEY'>, row: App
   return {
     id: row.id,
     code: row.code,
+    roundId: row.roundId,
     status: row.status,
     program: program ? { id: program.id, faculty: program.faculty, name: program.name } : null,
     fee: program?.feeSatang ?? 0,

@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { drizzle } from 'drizzle-orm/d1';
-import { and, eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import { applicationInputSchema, EDITABLE_STATUSES } from '@adm/shared';
 import type { ApplicationStatus } from '@adm/shared';
 import type { AppEnv } from '../env';
@@ -10,6 +10,7 @@ import { ApiError } from '../lib/errors';
 import { readJson } from '../lib/body';
 import { encryptPII, randomCode } from '../lib/crypto';
 import { uniqueViolationColumns } from '../lib/db-errors';
+import { actorLabel } from '../lib/audit';
 import { applicantAuth } from '../middleware/applicant-auth';
 import {
   applicationView, applyTransition, assertNationalIdFree, currentRound, nationalIdHash, ownedApplication,
@@ -76,46 +77,97 @@ applicationRoutes.post('/applications', async (c) => {
   return c.json(await applicationView(c.env, row), 201);
 });
 
+/**
+ * The applicant's application in the active round; with no active round, or none in it, their most recent
+ * application (by round opens_at) so a CONFIRMED / REJECTED result stays visible after the round CLOSES.
+ */
 applicationRoutes.get('/applications/mine', async (c) => {
+  const applicantId = c.get('applicant').id;
+  const db = drizzle(c.env.DB);
   const round = await currentRound(c.env);
-  if (!round) return c.json(null);
-  const [row] = await drizzle(c.env.DB)
-    .select()
-    .from(applications)
-    .where(and(eq(applications.roundId, round.id), eq(applications.applicantId, c.get('applicant').id)))
-    .limit(1);
+  let row: typeof applications.$inferSelect | undefined;
+  if (round) {
+    [row] = await db
+      .select()
+      .from(applications)
+      .where(and(eq(applications.roundId, round.id), eq(applications.applicantId, applicantId)))
+      .limit(1);
+  }
+  if (!row) {
+    const [latest] = await db
+      .select({ app: applications })
+      .from(applications)
+      .innerJoin(rounds, eq(rounds.id, applications.roundId))
+      .where(eq(applications.applicantId, applicantId))
+      .orderBy(desc(rounds.opensAt))
+      .limit(1);
+    row = latest?.app;
+  }
   if (!row) return c.json(null);
   return c.json(await applicationView(c.env, row));
 });
 
+/**
+ * Edits a DRAFT or RETURNED application. The program (and so the fee) is fixed once submitted:
+ * changing programId outside DRAFT → 409 PROGRAM_LOCKED (sending the stored programId back is not a change).
+ * Audited as APPLICATION_UPDATED with the changed field NAMES only, never values (PII).
+ */
 applicationRoutes.patch('/applications/:id', async (c) => {
   const applicant = c.get('applicant');
   const row = await ownedApplication(c.env, c.req.param('id'), applicant.id);
   if (!EDITABLE_STATUSES.includes(row.status as ApplicationStatus)) throw new ApiError(409, 'NOT_EDITABLE');
   const input = await readJson(c, patchSchema);
 
-  const patch: Partial<typeof applications.$inferInsert> = { updatedAt: new Date().toISOString() };
-  if (input.firstName !== undefined) patch.firstName = input.firstName;
-  if (input.lastName !== undefined) patch.lastName = input.lastName;
-  if (input.phone !== undefined) patch.phone = input.phone;
-  if (input.programId !== undefined) {
+  const now = new Date().toISOString();
+  const patch: Partial<typeof applications.$inferInsert> = { updatedAt: now };
+  const changed: string[] = [];
+  if (input.firstName !== undefined && input.firstName !== row.firstName) {
+    patch.firstName = input.firstName;
+    changed.push('firstName');
+  }
+  if (input.lastName !== undefined && input.lastName !== row.lastName) {
+    patch.lastName = input.lastName;
+    changed.push('lastName');
+  }
+  if (input.phone !== undefined && input.phone !== row.phone) {
+    patch.phone = input.phone;
+    changed.push('phone');
+  }
+  if (input.programId !== undefined && input.programId !== row.programId) {
+    if (row.status !== 'DRAFT') throw new ApiError(409, 'PROGRAM_LOCKED');
     await assertProgramActive(c.env.DB, input.programId);
     patch.programId = input.programId;
+    changed.push('programId');
   }
   if (input.nationalId !== undefined) {
     const hash = await nationalIdHash(c.env, input.nationalId);
-    await assertNationalIdFree(c.env, row.roundId, hash, row.id);
-    patch.nationalIdHash = hash;
-    patch.nationalIdEnc = await encryptPII(c.env, input.nationalId);
+    if (hash !== row.nationalIdHash) {
+      await assertNationalIdFree(c.env, row.roundId, hash, row.id);
+      patch.nationalIdHash = hash;
+      patch.nationalIdEnc = await encryptPII(c.env, input.nationalId);
+      changed.push('nationalId');
+    }
+  }
+  // Status guard keeps a concurrent submit from being edited underneath.
+  const q = drizzle(c.env.DB)
+    .update(applications)
+    .set(patch)
+    .where(and(eq(applications.id, row.id), eq(applications.status, row.status)))
+    .returning({ id: applications.id })
+    .toSQL();
+  const stmts = [c.env.DB.prepare(q.sql).bind(...q.params)];
+  if (changed.length > 0) {
+    // Same atomic batch: audited only if the guarded UPDATE changed the row.
+    stmts.push(
+      c.env.DB.prepare(
+        `INSERT INTO audit_logs (id, actor, action, entity, entity_id, before, after, created_at)
+         SELECT ?, ?, 'APPLICATION_UPDATED', 'application', ?, NULL, ?, ? WHERE changes() > 0`,
+      ).bind(crypto.randomUUID(), actorLabel({ kind: 'applicant', applicantId: applicant.id }), row.id, JSON.stringify({ fields: changed }), now),
+    );
   }
   try {
-    // Status guard keeps a concurrent submit from being edited underneath.
-    const res = await drizzle(c.env.DB)
-      .update(applications)
-      .set(patch)
-      .where(and(eq(applications.id, row.id), eq(applications.status, row.status)))
-      .returning({ id: applications.id });
-    if (res.length === 0) throw new ApiError(409, 'NOT_EDITABLE');
+    const [upd] = await c.env.DB.batch(stmts);
+    if (!upd || upd.results.length === 0) throw new ApiError(409, 'NOT_EDITABLE');
   } catch (e) {
     if (uniqueViolationColumns(e)?.includes('national_id_hash')) throw new ApiError(409, 'DUPLICATE_NATIONAL_ID');
     throw e;

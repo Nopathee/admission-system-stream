@@ -247,6 +247,95 @@ describe('applications', () => {
     expect(((await lost.json()) as Json).error.code).toBe('ALREADY_APPLIED');
   });
 
+  it('PATCH programId while RETURNED → 409 PROGRAM_LOCKED and program unchanged; same programId is not a change', async () => {
+    const { env: e, sent } = captureEnv();
+    const a = await loginAs(e, sent);
+    await env.DB.prepare(`INSERT INTO programs (id, faculty, name, fee_satang, seats, active) VALUES ('prog-cheap','f','ถูก',100,10,1)`).run();
+    const app = (await (await req(e, a.cookie, 'POST', '/api/applications', input())).json()) as Json;
+    await env.DB.prepare(`UPDATE applications SET status='RETURNED' WHERE id=?`).bind(app.id).run();
+    const res = await req(e, a.cookie, 'PATCH', `/api/applications/${app.id}`, { programId: 'prog-cheap' });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as Json).error.code).toBe('PROGRAM_LOCKED');
+    const row = await env.DB.prepare('SELECT program_id FROM applications WHERE id = ?').bind(app.id).first<Json>();
+    expect(row!.program_id).toBe('prog-cs');
+    // The web form sends the stored programId back with every save: that is not a change.
+    const same = await req(e, a.cookie, 'PATCH', `/api/applications/${app.id}`, { programId: 'prog-cs', firstName: 'สมหญิง' });
+    expect(same.status).toBe(200);
+  });
+
+  it('PATCH other fields while RETURNED → 200 + APPLICATION_UPDATED audit with changed field names only (no values)', async () => {
+    const { env: e, sent } = captureEnv();
+    const a = await loginAs(e, sent);
+    const app = (await (await req(e, a.cookie, 'POST', '/api/applications', input())).json()) as Json;
+    await env.DB.prepare(`UPDATE applications SET status='RETURNED' WHERE id=?`).bind(app.id).run();
+    const newId = mkId('110170023071');
+    const res = await req(e, a.cookie, 'PATCH', `/api/applications/${app.id}`, {
+      firstName: 'สมหญิง', lastName: 'ใจดี', phone: '0899999999', nationalId: newId, programId: 'prog-cs',
+    });
+    expect(res.status).toBe(200);
+    const rows = await env.DB.prepare(`SELECT actor, action, entity, entity_id, before, after FROM audit_logs WHERE action = 'APPLICATION_UPDATED'`).all<Json>();
+    expect(rows.results).toHaveLength(1);
+    const audit = rows.results[0]!;
+    expect(audit.actor).toMatch(/^applicant:/);
+    expect(audit.entity).toBe('application');
+    expect(audit.entity_id).toBe(app.id);
+    expect(audit.before).toBeNull();
+    // lastName and programId were sent with their stored values: not changed, not listed.
+    expect(JSON.parse(audit.after)).toEqual({ fields: ['firstName', 'phone', 'nationalId'] });
+    const text = JSON.stringify(audit);
+    for (const pii of ['สมหญิง', 'ใจดี', '0899999999', newId, VALID_ID_A, '0812345678']) expect(text).not.toContain(pii);
+  });
+
+  it('PATCH programId while DRAFT is still allowed (and audited by field name)', async () => {
+    const { env: e, sent } = captureEnv();
+    const a = await loginAs(e, sent);
+    await env.DB.prepare(`INSERT INTO programs (id, faculty, name, fee_satang, seats, active) VALUES ('prog-ee','f','ไฟฟ้า',70000,10,1)`).run();
+    const app = (await (await req(e, a.cookie, 'POST', '/api/applications', input())).json()) as Json;
+    const res = await req(e, a.cookie, 'PATCH', `/api/applications/${app.id}`, { programId: 'prog-ee' });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Json;
+    expect(body.program.id).toBe('prog-ee');
+    expect(body.fee).toBe(70000);
+    const audit = await env.DB.prepare(`SELECT after FROM audit_logs WHERE action = 'APPLICATION_UPDATED'`).first<Json>();
+    expect(JSON.parse(audit!.after)).toEqual({ fields: ['programId'] });
+  });
+
+  it('GET /mine after the round is CLOSED → still returns the CONFIRMED application (latest round first)', async () => {
+    const { env: e, sent } = captureEnv();
+    const a = await loginAs(e, sent);
+    const app = (await (await req(e, a.cookie, 'POST', '/api/applications', input())).json()) as Json;
+    await env.DB.prepare(`UPDATE applications SET status='CONFIRMED', result='ADMIT' WHERE id=?`).bind(app.id).run();
+    await env.DB.prepare(`UPDATE rounds SET phase='CLOSED' WHERE id='r1'`).run();
+    // An older closed round with another application of the same applicant must not win.
+    await env.DB.prepare(
+      `INSERT INTO rounds (id, name, opens_at, closes_at, announce_at, confirm_deadline, phase) VALUES ('r0','รอบ 0','2025-01-01T00:00:00Z','2025-02-01T00:00:00Z','2025-03-01T00:00:00Z','2025-04-01T00:00:00Z','CLOSED')`,
+    ).run();
+    const applicantId = (await env.DB.prepare('SELECT applicant_id FROM applications WHERE id = ?').bind(app.id).first<Json>())!.applicant_id;
+    await env.DB.prepare(
+      `INSERT INTO applications (id,code,round_id,applicant_id,program_id,status,updated_at) VALUES ('old','APPOLD00000','r0',?,'prog-cs','REJECTED','x')`,
+    ).bind(applicantId).run();
+    const res = await req(e, a.cookie, 'GET', '/api/applications/mine');
+    expect(res.status).toBe(200);
+    const mine = (await res.json()) as Json;
+    expect(mine.id).toBe(app.id);
+    expect(mine.status).toBe('CONFIRMED');
+    expect(mine.result).toBe('ADMIT');
+  });
+
+  it('GET /mine with an active round but no application in it → falls back to the latest earlier application', async () => {
+    const { env: e, sent } = captureEnv();
+    const a = await loginAs(e, sent);
+    const app = (await (await req(e, a.cookie, 'POST', '/api/applications', input())).json()) as Json;
+    await env.DB.prepare(`UPDATE applications SET status='CONFIRMED', result='ADMIT' WHERE id=?`).bind(app.id).run();
+    await env.DB.prepare(`UPDATE rounds SET phase='CLOSED' WHERE id='r1'`).run();
+    await env.DB.prepare(
+      `INSERT INTO rounds (id, name, opens_at, closes_at, announce_at, confirm_deadline, phase) VALUES ('r2','รอบ 2','2027-01-01T00:00:00Z','2027-02-01T00:00:00Z','2027-03-01T00:00:00Z','2027-04-01T00:00:00Z','OPEN')`,
+    ).run();
+    const mine = (await (await req(e, a.cookie, 'GET', '/api/applications/mine')).json()) as Json;
+    expect(mine.id).toBe(app.id);
+    expect(mine.roundId).toBe('r1');
+  });
+
   it('uniqueViolationColumns classifies real D1 errors by column and ignores other constraint failures', async () => {
     const { uniqueViolationColumns } = await import('../src/lib/db-errors');
     const ins = (id: string, code: string, applicant: string, hash: string) =>
