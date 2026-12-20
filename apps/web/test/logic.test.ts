@@ -15,6 +15,7 @@ const app = (over: Partial<Application> = {}): Application => ({
   nationalIdMasked: null,
   phone: '0812345678',
   documents: [],
+  paid: false,
   ...over,
 });
 
@@ -41,24 +42,25 @@ describe('programLocked', () => {
 
 describe('timelineClasses', () => {
   const pay = (status: 'PAID' | 'EXPIRED') => ({ ref: 'P1', status, amountSatang: 50000, expiresAt: 'x', paidAt: null });
-  it('REJECTED without a PAID payment: payment step is not drawn as done', () => {
-    expect(timelineClasses(app({ status: 'REJECTED' }))[1]).toBe('todo');
-    expect(timelineClasses(app({ status: 'REJECTED', latestPayment: pay('EXPIRED') }))[1]).toBe('todo');
+  it('unpaid REJECTED (server paid=false): payment and review steps todo, announce step problem', () => {
+    expect(timelineClasses(app({ status: 'REJECTED' }))).toEqual(['done', 'todo', 'todo', 'problem', 'todo']);
+    // latestPayment no longer decides: the server-side flag does.
+    expect(timelineClasses(app({ status: 'REJECTED', latestPayment: pay('PAID') }))).toEqual(['done', 'todo', 'todo', 'problem', 'todo']);
   });
-  it('REJECTED after paying: payment step done, announce step marked problem', () => {
-    expect(timelineClasses(app({ status: 'REJECTED', latestPayment: pay('PAID') }))).toEqual(['done', 'done', 'done', 'problem', 'todo']);
+  it('paid REJECTED keeps payment and review done, even if the latest payment is not PAID', () => {
+    expect(timelineClasses(app({ status: 'REJECTED', paid: true }))).toEqual(['done', 'done', 'done', 'problem', 'todo']);
+    expect(timelineClasses(app({ status: 'REJECTED', paid: true, latestPayment: pay('EXPIRED') }))).toEqual(['done', 'done', 'done', 'problem', 'todo']);
   });
   it('other statuses keep their position', () => {
     expect(timelineClasses(app({ status: 'PENDING_PAYMENT' }))).toEqual(['done', 'current', 'todo', 'todo', 'todo']);
-    expect(timelineClasses(app({ status: 'CONFIRMED' }))).toEqual(['done', 'done', 'done', 'done', 'done']);
+    expect(timelineClasses(app({ status: 'CONFIRMED', paid: true }))).toEqual(['done', 'done', 'done', 'done', 'done']);
   });
 });
 
 describe('pay page state', () => {
-  it('isPaidOrBeyond: anything but DRAFT / PENDING_PAYMENT counts as paid', () => {
-    expect(isPaidOrBeyond('DRAFT')).toBe(false);
-    expect(isPaidOrBeyond('PENDING_PAYMENT')).toBe(false);
-    for (const s of ['PAID', 'UNDER_REVIEW', 'RETURNED', 'VERIFIED', 'ADMITTED', 'CONFIRMED'] as const) expect(isPaidOrBeyond(s)).toBe(true);
+  it('isPaidOrBeyond: whitelist of statuses only reachable after paying; REJECTED is not one', () => {
+    for (const s of ['PAID', 'UNDER_REVIEW', 'RETURNED', 'VERIFIED', 'ADMITTED', 'CONFIRMED', 'FORFEITED'] as const) expect(isPaidOrBeyond(s)).toBe(true);
+    for (const s of ['DRAFT', 'PENDING_PAYMENT', 'REJECTED'] as const) expect(isPaidOrBeyond(s)).toBe(false);
   });
   it('settledPayView after a re-fetch', () => {
     expect(settledPayView(null, 'expired')).toEqual({ kind: 'not-payable', app: null });
@@ -71,6 +73,10 @@ describe('pay page state', () => {
     expect(settledPayView(pending, null)).toEqual({ kind: 'not-payable', app: pending });
     const draft = app({ status: 'DRAFT' });
     expect(settledPayView(draft, 'expired')).toEqual({ kind: 'not-payable', app: draft });
+    // Rejected at announce while still unpaid: not "paid".
+    const rejected = app({ status: 'REJECTED' });
+    expect(settledPayView(rejected, 'expired')).toEqual({ kind: 'not-payable', app: rejected });
+    expect(settledPayView(rejected, null)).toEqual({ kind: 'not-payable', app: rejected });
   });
   it('isUnauthenticated: only an ApiError with status 401', () => {
     expect(isUnauthenticated(new ApiError(401, 'UNAUTHENTICATED'))).toBe(true);
@@ -80,7 +86,7 @@ describe('pay page state', () => {
 });
 
 describe('editableApplication', () => {
-  const round = (id: string, phase: 'OPEN' | 'CLOSED') => ({ id, name: 'r', phase, opensAt: '', closesAt: '', announceAt: '', confirmDeadline: '' });
+  const round = (id: string, phase: 'OPEN' | 'REVIEW' | 'CLOSED') => ({ id, name: 'r', phase, opensAt: '', closesAt: '', announceAt: '', confirmDeadline: '' });
   it('an application from an earlier round does not block applying in a new OPEN round', () => {
     const old = app({ roundId: 'r1', status: 'CONFIRMED' });
     expect(editableApplication(old, round('r2', 'OPEN'))).toBeNull();
@@ -91,5 +97,14 @@ describe('editableApplication', () => {
     const old = app({ roundId: 'r1', status: 'CONFIRMED' });
     expect(editableApplication(old, null)).toBe(old);
     expect(editableApplication(null, round('r2', 'OPEN'))).toBeNull();
+  });
+  it('an old-round DRAFT is never editable outside its round: no round, or a round not OPEN → null', () => {
+    const oldDraft = app({ roundId: 'r1', status: 'DRAFT' });
+    expect(editableApplication(oldDraft, null)).toBeNull();
+    expect(editableApplication(oldDraft, round('r2', 'REVIEW'))).toBeNull();
+    const oldReturned = app({ roundId: 'r1', status: 'RETURNED' });
+    expect(editableApplication(oldReturned, null)).toBeNull();
+    // Its own round still counts.
+    expect(editableApplication(oldDraft, round('r1', 'REVIEW'))).toBe(oldDraft);
   });
 });

@@ -336,6 +336,25 @@ describe('applications', () => {
     expect(mine.roundId).toBe('r1');
   });
 
+  it('view.paid is true only when some payment of the application is PAID (not just the latest one)', async () => {
+    const { env: e, sent } = captureEnv();
+    const a = await loginAs(e, sent);
+    const app = (await (await req(e, a.cookie, 'POST', '/api/applications', input())).json()) as Json;
+    expect(app.paid).toBe(false);
+    const pay = (id: string, status: string, createdAt: string) =>
+      env.DB.prepare(
+        `INSERT INTO payments (id, ref, application_id, amount_satang, status, provider_ref, qr_payload, expires_at, created_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+      ).bind(id, `REF-${id}`, app.id, 50000, status, `PR-${id}`, 'qr', '2026-01-01T00:15:00Z', createdAt).run();
+    await pay('p1', 'EXPIRED', '2026-01-01T00:00:00Z');
+    expect(((await (await req(e, a.cookie, 'GET', '/api/applications/mine')).json()) as Json).paid).toBe(false);
+    await pay('p2', 'PAID', '2026-01-01T00:01:00Z');
+    await pay('p3', 'DUPLICATE', '2026-01-01T00:02:00Z'); // latest is not PAID, but the application was paid
+    await env.DB.prepare(`UPDATE applications SET status='REJECTED' WHERE id=?`).bind(app.id).run();
+    const mine = (await (await req(e, a.cookie, 'GET', '/api/applications/mine')).json()) as Json;
+    expect(mine.latestPayment.status).toBe('DUPLICATE');
+    expect(mine.paid).toBe(true);
+  });
+
   it('uniqueViolationColumns classifies real D1 errors by column and ignores other constraint failures', async () => {
     const { uniqueViolationColumns } = await import('../src/lib/db-errors');
     const ins = (id: string, code: string, applicant: string, hash: string) =>

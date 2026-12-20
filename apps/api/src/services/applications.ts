@@ -103,6 +103,10 @@ export async function applicationView(env: Pick<Env, 'DB' | 'PII_KEY'>, row: App
     .from(documents)
     .where(eq(documents.applicationId, row.id));
   const [pay] = await db.select().from(payments).where(eq(payments.applicationId, row.id)).orderBy(desc(payments.createdAt)).limit(1);
+  // Was the application ever paid? (Its latest payment may be a later DUPLICATE/EXPIRED one.)
+  const paidRow = await env.DB.prepare(`SELECT EXISTS(SELECT 1 FROM payments WHERE application_id = ? AND status = 'PAID') AS paid`)
+    .bind(row.id)
+    .first<{ paid: number }>();
   let returnComment: string | undefined;
   if (row.status === 'RETURNED') {
     const [rv] = await db
@@ -126,6 +130,7 @@ export async function applicationView(env: Pick<Env, 'DB' | 'PII_KEY'>, row: App
     nationalIdMasked: row.nationalIdEnc ? maskNationalId(await decryptPII(env, row.nationalIdEnc)) : null,
     phone: row.phone,
     documents: docs,
+    paid: (paidRow?.paid ?? 0) === 1,
     ...(announced && row.result ? { result: row.result } : {}),
     ...(returnComment !== undefined ? { returnComment } : {}),
     ...(pay

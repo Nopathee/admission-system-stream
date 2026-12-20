@@ -34,6 +34,8 @@ export type Application = {
   nationalIdMasked: string | null;
   phone: string;
   documents: { kind: DocumentKind; mime: string; size: number }[];
+  /** Server-side: some payment of this application is PAID (the latest one may not be). */
+  paid: boolean;
   result?: 'ADMIT' | 'REJECT';
   returnComment?: string;
   latestPayment?: { ref: string; status: PaymentStatus; amountSatang: number; expiresAt: string; paidAt: string | null };

@@ -1,4 +1,4 @@
-import type { ApplicationStatus } from '@adm/shared';
+import { EDITABLE_STATUSES, type ApplicationStatus } from '@adm/shared';
 import { ApiError, type Application, type Round } from './api-types';
 
 /** Pure page logic (no React), unit-tested in test/logic.test.ts. */
@@ -10,10 +10,12 @@ export function programLocked(app: Application | null): boolean {
 
 /**
  * The application the Apply page works on. /applications/mine falls back to an earlier round's
- * application; that one must not stop the applicant from starting a new one in an OPEN round.
+ * application. That one must not stop the applicant from starting a new one in an OPEN round, and an
+ * old DRAFT/RETURNED is never editable outside its own round (with no round or a round not OPEN, Apply
+ * then shows "not open"). An old final application (CONFIRMED, REJECTED, …) is kept: Apply redirects it to /status.
  */
 export function editableApplication(mine: Application | null, round: Round | null): Application | null {
-  if (mine && round && round.phase === 'OPEN' && mine.roundId !== round.id) return null;
+  if (mine && mine.roundId !== round?.id && (round?.phase === 'OPEN' || EDITABLE_STATUSES.includes(mine.status))) return null;
   return mine;
 }
 
@@ -39,19 +41,21 @@ export const timelineStep = (status: ApplicationStatus): number => POSITION[stat
 
 /**
  * Class of each timeline step. A REJECTED application may never have been paid (announce rejects
- * PENDING_PAYMENT too), so its payment step is drawn from the latest payment, not from the position.
+ * PENDING_PAYMENT too): unless the server says it was paid, its payment and review steps are 'todo'.
  */
 export function timelineClasses(app: Application): StepClass[] {
   const pos = POSITION[app.status];
   return Array.from({ length: TIMELINE_STEPS }, (_, i): StepClass => {
-    if (i === 1 && app.status === 'REJECTED') return app.latestPayment?.status === 'PAID' ? 'done' : 'todo';
+    if (app.status === 'REJECTED' && !app.paid && (i === 1 || i === 2)) return 'todo';
     return i < pos.step ? 'done' : i === pos.step ? pos.state : 'todo';
   });
 }
 
-/** After payment the application moves on (PAID → review → result): anything but DRAFT / PENDING_PAYMENT. */
+/** Statuses only reachable after paying. REJECTED is not one: announce also rejects unpaid applications. */
+const PAID_OR_BEYOND: readonly ApplicationStatus[] = ['PAID', 'UNDER_REVIEW', 'RETURNED', 'VERIFIED', 'ADMITTED', 'CONFIRMED', 'FORFEITED'];
+
 export function isPaidOrBeyond(status: ApplicationStatus): boolean {
-  return status !== 'DRAFT' && status !== 'PENDING_PAYMENT';
+  return PAID_OR_BEYOND.includes(status);
 }
 
 export type SettledPayView =
@@ -60,7 +64,7 @@ export type SettledPayView =
   | { kind: 'not-payable'; app: Application | null };
 
 /**
- * The /pay view after re-fetching the application: paid if it has moved past payment; otherwise the
+ * The /pay view after re-fetching the application: paid if its status is only reachable after paying; otherwise the
  * expired/failed notice (only while still PENDING_PAYMENT and a reason is given); else not payable.
  */
 export function settledPayView(fresh: Application | null, reason: 'expired' | 'failed' | null): SettledPayView {
