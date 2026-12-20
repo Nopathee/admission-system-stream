@@ -4,8 +4,9 @@
  *  - dist/_headers (emitted by vite.config.ts), which Workers Static Assets applies to every asset
  *    served without running the Worker (run_worker_first covers only /api/*).
  * Same policy as the web app minus Turnstile, plus `blob:` in img-src only: document image previews
- * are fetched as blobs and shown via URL.createObjectURL. PDFs are opened as a blob URL in a new tab
- * (a top-level navigation, not a frame), so frames and plugins stay fully disabled.
+ * are fetched as blobs and shown via URL.createObjectURL. PDFs are download-only (a blob: document
+ * inherits this CSP, and object-src/frame-src 'none' would block the PDF viewer), so frames and
+ * plugins stay fully disabled.
  */
 export const CSP = [
   "default-src 'self'",

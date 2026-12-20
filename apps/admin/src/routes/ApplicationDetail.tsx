@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { formatBaht } from '@adm/shared';
 import { api, type ApplicationDetail, type DocumentKind, type Result, type ResultOutcome } from '../api';
@@ -12,7 +12,18 @@ const EXT: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', '
 
 export function ApplicationDetailPage() {
   const { id = '' } = useParams();
-  const detail = useLoad(() => api.application(id), [id]);
+  // Each detail GET writes a VIEW_PII audit row: share the in-flight request so StrictMode's double
+  // effect (dev) does not fetch twice. A later reload() fetches afresh once the previous one settled.
+  const inflight = useRef<{ id: string; p: Promise<ApplicationDetail> } | null>(null);
+  const detail = useLoad(() => {
+    const cur = inflight.current;
+    if (cur && cur.id === id) return cur.p;
+    const p: Promise<ApplicationDetail> = api.application(id).finally(() => {
+      if (inflight.current?.p === p) inflight.current = null;
+    });
+    inflight.current = { id, p };
+    return p;
+  }, [id]);
 
   return (
     <>
@@ -101,9 +112,10 @@ function Detail({ app, reload }: { app: ApplicationDetail; reload: () => void })
 }
 
 /**
- * Fetched only on click (each download is audited as VIEW_DOCUMENT). Images render from a blob: URL
- * (CSP img-src allows blob:); PDFs open as a blob: URL in a new tab or download — never framed (CSP
- * keeps frame-src/object-src 'none'). Object URLs are revoked on unmount.
+ * Fetched only on click (each download is audited as VIEW_DOCUMENT). Images render inline from a blob:
+ * URL (CSP img-src allows blob:). PDFs are download-only: a blob: document inherits this page's CSP
+ * (object-src/frame-src 'none'), which blocks the browser's PDF viewer, so opening one in a tab would
+ * render blank. Object URLs are revoked on unmount.
  */
 function DocumentPreview({ appId, kind, mime, size }: { appId: string; kind: DocumentKind; mime: string; size: number }) {
   const [blob, setBlob] = useState<Blob | null>(null);
@@ -143,13 +155,8 @@ function DocumentPreview({ appId, kind, mime, size }: { appId: string; kind: Doc
         <>
           {PREVIEWABLE_IMAGE.has(mime) && <img className="doc-image" src={url} alt={DOC_LABEL[kind]} />}
           <div className="actions">
-            {mime === 'application/pdf' && (
-              <a className="button primary" href={url} target="_blank" rel="noopener noreferrer">
-                เปิด PDF ในแท็บใหม่
-              </a>
-            )}
-            <a className="button" href={url} download={fileName}>
-              ดาวน์โหลด
+            <a className="button primary" href={url} download={fileName}>
+              {mime === 'application/pdf' ? 'ดาวน์โหลด PDF' : 'ดาวน์โหลด'}
             </a>
           </div>
         </>

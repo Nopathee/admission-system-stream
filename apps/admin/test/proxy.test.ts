@@ -162,6 +162,14 @@ describe('non-API requests (assets)', () => {
     expect(CSP).not.toMatch(/https?:/);
   });
 
+  it('blob: is allowed for images only: never for frames, objects, scripts or navigation targets', () => {
+    // PDFs are download-only in the SPA, so no directive other than img-src needs blob:.
+    const directives = CSP.split('; ').filter((d) => d.includes('blob:'));
+    expect(directives).toEqual(["img-src 'self' data: blob:"]);
+    expect(CSP).toContain("frame-src 'none'");
+    expect(CSP).toContain("object-src 'none'");
+  });
+
   it('_headers file applies the same headers to every static asset', () => {
     const lines = renderHeadersFile().split('\n');
     expect(lines[0]).toBe('/*');
