@@ -1,83 +1,83 @@
-# Security: threat model and controls
+# ความปลอดภัย: threat model และมาตรการ
 
-Scope: the four Workers (`web`, `admin`, `api`, `mock-bank`) on `*.workers.dev`, their D1/R2/KV/Queues data,
-and the CI/CD pipeline. Paths are relative to the repo root. Tests named here exercise each control.
+ขอบเขต: Worker 4 ตัว (`web`, `admin`, `api`, `mock-bank`) บน `*.workers.dev` ข้อมูลใน D1/R2/KV/Queues ของ Worker เหล่านั้น
+และ pipeline CI/CD path ทั้งหมดนับจาก root ของ repo test ที่ระบุไว้ใช้ทดสอบมาตรการแต่ละข้อ
 
-## Assets and trust boundaries
+## ทรัพย์สินและขอบเขตความเชื่อถือ (trust boundaries)
 
-**Assets:**
+**ทรัพย์สิน:**
 
-- applicant PII: name, national id, phone, email
-- uploaded documents
-- payment state, which must never lose real money
-- application results
-- staff powers: review, results, announce, demo reset
+- ข้อมูลส่วนบุคคลของผู้สมัคร: ชื่อ เลขบัตรประชาชน เบอร์โทรศัพท์ อีเมล
+- เอกสารที่อัปโหลด
+- สถานะการชำระเงิน ซึ่งต้องไม่ทำให้เงินจริงสูญหาย
+- ผลการคัดเลือก
+- อำนาจของเจ้าหน้าที่: ตรวจเอกสาร ใส่ผล ประกาศผล รีเซ็ต demo
 - secrets: `PII_KEY`, `HASH_PEPPER`, `WEBHOOK_SECRET`, `MOCK_BANK_API_KEY`, `TURNSTILE_SECRET`, `CF_AE_TOKEN`
 
-**Boundaries:**
+**ขอบเขต:**
 
-1. internet → `web`, which is public and forwards `/api/*` except `/api/admin/**`
+1. internet → `web` ซึ่งเป็นสาธารณะ และส่งต่อ `/api/*` ยกเว้น `/api/admin/**`
 2. internet → Cloudflare Access → `admin`
-3. `web`/`admin` → `api`, over service bindings only. The api has no URL.
-4. `mock-bank` → `web` → `api`, as a signed webhook
-5. `api` → `mock-bank`, over a service binding with a bearer key
-6. GitHub Actions → Cloudflare, with an API token stored in GitHub secrets
+3. `web`/`admin` → `api` ผ่าน service binding เท่านั้น api ไม่มี URL
+4. `mock-bank` → `web` → `api` ในรูป webhook ที่เซ็นแล้ว
+5. `api` → `mock-bank` ผ่าน service binding พร้อม bearer key
+6. GitHub Actions → Cloudflare ด้วย API token ที่เก็บใน GitHub secrets
 
 ## STRIDE
 
-| # | Threat | Control | Where in code |
+| # | ภัยคุกคาม | มาตรการ | อยู่ที่ไหนในโค้ด |
 |---|---|---|---|
-| **S — Spoofing** | | | |
-| S1 | Someone signs in as an applicant, or abuses OTP: brute force or bot floods | 6-digit OTP stored only as an HMAC hash. TTL 5 min. At most 5 wrong tries, counted with an atomic conditional `UPDATE … WHERE attempts < 5`. Turnstile is checked before an OTP is sent. A per-IP Rate Limiting binding stops bursts (60 s). D1 counters allow 5/h per email and 20/h per IP. The response is identical whether or not the email exists. | `apps/api/src/routes/auth.ts`, `apps/api/src/lib/turnstile.ts`, `apps/api/src/lib/rate-limit.ts`, `OTP_RATE` in `apps/api/wrangler.jsonc`, test `apps/api/test/auth.test.ts` |
-| S2 | A stolen or forged session | Random token. Only its SHA-256 is stored, in `sessions`. 24 h expiry; logout deletes the row. Cookie `__Host-sid; HttpOnly; Secure; SameSite=Strict; Path=/`. | `apps/api/src/lib/session.ts`, `apps/api/src/middleware/applicant-auth.ts`, `apps/api/src/routes/auth.ts` |
-| S3 | Someone poses as staff by sending a fake `Cf-Access-Jwt-Assertion`, or by reaching the api around Access | The api verifies the Access JWT itself with jose against `https://<team>/cdn-cgi/access/certs`: audience `ACCESS_AUD`, issuer the team domain, **algorithm pinned to RS256**. The role comes from the `staff` table (lowercased email), so a valid Access login without a staff row gets 403. The api has no public URL (`workers_dev: false`, `preview_urls: false`, no routes). The admin Worker sits entirely behind Access and has `preview_urls: false`. The web proxy deletes any client-supplied `cf-access-jwt-assertion`. | `apps/api/src/middleware/staff-auth.ts`, `apps/api/wrangler.jsonc`, `apps/admin/wrangler.jsonc`, `apps/web/worker/index.ts`, test `apps/api/test/staff-auth.test.ts` |
-| S4 | A forged payment webhook | HMAC-SHA256 over `timestamp + "." + body` with `WEBHOOK_SECRET`, compared in constant time. Timestamp skew ≤ 300 s; anything else gets 401 `BAD_SIGNATURE` / `STALE_WEBHOOK` and the `webhook_rejected` metric. | `packages/shared/src/webhook.ts`, `apps/api/src/payments/mock-bank.ts`, `apps/api/src/routes/webhooks.ts`, tests `packages/shared/test/webhook.test.ts`, `apps/api/test/webhooks.test.ts` |
-| S5 | Someone calls the mock-bank charge API directly | Bearer `API_KEY` on every method, compared as SHA-256 digests in constant time. Pay/replay buttons require a same-origin `Origin`. | `apps/mock-bank/src/index.ts`, test `apps/mock-bank/test/bank.test.ts` |
-| **T — Tampering** | | | |
-| T1 | CSRF on state-changing requests | Strict `Origin` check: the `WEB_ORIGIN` for applicant routes, `ADMIN_ORIGIN` for `/api/admin/*`. This adds to `SameSite=Strict`. | `apps/api/src/middleware/origin-check.ts` |
-| T2 | A replayed or duplicated webhook pays or emails twice | `webhook_events.event_id` is unique, so a repeat returns `DUPLICATE_EVENT`. Settlement is idempotent: every write is guarded by status. A success that arrives after QR expiry is still accepted while the application is `PENDING_PAYMENT`. A second payment for an already-paid application becomes `DUPLICATE` with a `DUPLICATE_PAYMENT` alert, and the dashboard shows it as needing a refund. | `apps/api/src/routes/webhooks.ts`, `apps/api/src/services/settle.ts`, tests `apps/api/test/webhooks.test.ts`, `apps/api/test/payments.test.ts` |
-| T3 | A webhook with the wrong amount or reference | Amount and ref are checked against the payment row. On a mismatch the system records an `AMOUNT_MISMATCH` alert and metric and changes no state. | `apps/api/src/services/settle.ts` |
-| T4 | An applicant edits an application or swaps a file after submitting it | Edits and uploads are allowed only in `DRAFT`/`RETURNED`; otherwise 409 `NOT_EDITABLE`. Every status change goes through `transition()`, which checks role and current status. | `packages/shared/src/status.ts`, `apps/api/src/services/applications.ts`, `apps/api/src/routes/applications.ts`, `apps/api/src/routes/documents.ts`, test `apps/api/test/applications.test.ts` |
-| T5 | Injection | Zod validates every body. All SQL uses bound parameters through Drizzle or `prepare().bind()`. The seed script validates emails and quotes SQL literals. | `packages/shared/src/schemas.ts`, `apps/api/src/lib/body.ts`, `scripts/seed-sql.ts`, test `apps/api/test/seed.test.ts` |
-| T6 | A disguised file (an `.exe` renamed to `.pdf`) or an oversized upload | The type comes from magic bytes (JPEG/PNG/PDF) read from the first bytes of the stream. Nothing reaches R2 until the type is accepted. Size ≤ 5 MB (413). Objects are named `applications/{applicationId}/{uuid}` and the client filename is never used. | `apps/api/src/routes/documents.ts`, test `apps/api/test/documents.test.ts` |
-| **R — Repudiation** | | | |
-| R1 | Staff or a system action is denied later | `audit_logs` records actor, action, entity, before/after and time for every transition and every staff action, including demo reset and announce. Admins can read it in "บันทึกการใช้งาน". | `apps/api/src/lib/audit.ts`, `apps/api/src/services/applications.ts`, `apps/api/src/routes/admin/audit.ts`, `apps/admin/src/routes/Audit.tsx` |
-| R2 | Staff viewing PII leaves no trace | Opening an application detail decrypts the national id and writes a `VIEW_PII` audit row. | `apps/api/src/routes/admin/applications.ts` |
-| **I — Information disclosure** | | | |
-| I1 | A database leak exposes national ids | AES-256-GCM with a random 12-byte IV; the key is in Workers Secrets (`PII_KEY`). Duplicate detection uses an HMAC (`HASH_PEPPER`) in `national_id_hash`. Applicants see the id masked. | `apps/api/src/lib/crypto.ts`, `apps/api/src/services/applications.ts`, `packages/shared/src/national-id.ts`, test `apps/api/test/crypto.test.ts` |
-| I2 | An applicant reads someone else's application or files | Every applicant query is scoped to `applicant_id` from the session. Documents are served only through the api after an ownership or staff check, as `content-disposition: attachment`. | `apps/api/src/routes/applications.ts`, `apps/api/src/routes/documents.ts`, `apps/api/src/services/documents.ts`, test `apps/api/test/documents.test.ts` |
-| I3 | Public reading of uploaded files | The R2 bucket is private: no public bucket and no r2.dev URL. Files are reachable only through the api. | `r2_buckets` in `apps/api/wrangler.jsonc`, README "Cloudflare setup from zero" |
-| I4 | Applicants reaching admin endpoints through the public site | The web proxy fully percent-decodes the path (up to 4 passes; a malformed encoding gets 400), folds `\` to `/`, collapses `//`, `.` and `..`, lowercases, and returns 404 for `/api/admin/**`, including matrix-style `admin;x`. The admin proxy forwards only `/api/admin/**`. | `apps/web/worker/index.ts`, `apps/admin/worker/index.ts`, tests `apps/web/test/proxy.test.ts`, `apps/admin/test/proxy.test.ts` |
-| I5 | XSS, clickjacking, MIME sniffing | Strict CSP on web (Turnstile origins only) and admin (`default-src 'self'`; `frame-ancestors 'none'`, `object-src 'none'`). Also HSTS, `X-Content-Type-Options: nosniff`, Referrer-Policy and `X-Frame-Options`. Static assets get the same headers through a generated `dist/_headers`. The api sets its own headers too. | `apps/web/worker/security-headers.ts`, `apps/admin/worker/security-headers.ts`, `apps/api/src/middleware/security-headers.ts`, test `apps/api/test/headers.test.ts` |
-| I6 | PII in logs, metrics or dead letters | Request logs hold the route pattern, status, ms and actor kind only. Metrics never hold PII. Notification dead letters store only the subject, a masked recipient (`a***@gmail.com`) and the time, never the body, which may contain an OTP. | `apps/api/src/middleware/request-id.ts`, `apps/api/src/lib/metrics.ts`, `apps/api/src/lib/notify.ts`, test `apps/api/test/notify.test.ts` |
-| I7 | Secrets in the repo | Secrets exist only in Workers Secrets and GitHub secrets. The repo has `.dev.vars.example` with dev-only values, and `.dev.vars` is gitignored. CI uses `permissions: contents: read` and `persist-credentials: false`. | `apps/api/.dev.vars.example`, `apps/mock-bank/.dev.vars.example`, `.gitignore`, `.github/workflows/*.yml` |
-| **D — Denial of service** | | | |
-| D1 | OTP, email or request floods | Turnstile plus burst and hourly limits (S1). Emails go through a queue with retries and a DLQ, and the DLQ size is on the dashboard and alerted. | `apps/api/src/routes/auth.ts`, `apps/api/src/lib/notify.ts`, `apps/api/src/cron/index.ts` |
-| D2 | Hitting Free-plan CPU or subrequest limits | No password KDFs; streamed uploads; QR drawn in the browser. Each cron run has a hard call budget: 30 + 6 + 9 = 45 of the 50 allowed. Demo reset removes at most 10 R2 pages per click. | `apps/api/src/cron/index.ts`, `apps/api/src/routes/admin/demo.ts` |
-| D3 | A lost webhook leaves an applicant stuck after paying | The cron reconciles PENDING payments, and EXPIRED ones up to 1 h old, through `getCharge`. The mock-bank retries delivery from its own queue with backoff. | `apps/api/src/cron/index.ts`, `apps/mock-bank/src/index.ts` |
-| **E — Elevation of privilege** | | | |
-| E1 | A reviewer performs admin actions | Role ranks are checked on each route: `staffAuth('admin')` guards rounds, programs, announce, demo, inbox and audit. Demo routes also require `DEMO_MODE === 'true'`. | `apps/api/src/middleware/staff-auth.ts`, `apps/api/src/routes/admin/index.ts`, `apps/api/src/routes/admin/common.ts`, test `apps/api/test/rounds.test.ts` |
-| E2 | An applicant drives a transition reserved for staff or the system | `transition()` checks the actor kind for each event, for example `RETURN` is staff-only and `RESUBMIT` is applicant-only. | `packages/shared/src/status.ts`, test `packages/shared/test/status.test.ts` |
-| E3 | Paying an old, unused QR after the application is already paid | When a payment succeeds, its sibling PENDING or EXPIRED charges are cancelled at the bank (mock-bank `POST /charges/:ref/cancel`), so a later pay attempt gets 409. The cron retries cancels that failed. | `apps/api/src/services/cancel-siblings.ts`, `apps/mock-bank/src/index.ts`, test `apps/api/test/cancel-siblings.test.ts` |
-| E4 | The deploy pipeline as an attack path | Workflows have `contents: read` only. Production deploys need the `production` environment with required reviewers and run only from `main`. A placeholder check stops half-configured deploys. | `.github/workflows/deploy.yml`, `scripts/check-env-config.ts` |
+| **S — Spoofing (ปลอมตัว)** | | | |
+| S1 | มีคนเข้าระบบเป็นผู้สมัคร หรือใช้ OTP ในทางที่ผิด: เดาสุ่มหรือบอตยิงถล่ม | OTP 6 หลักเก็บเป็น HMAC hash เท่านั้น อายุ 5 นาที ผิดได้ไม่เกิน 5 ครั้ง นับด้วย conditional `UPDATE … WHERE attempts < 5` แบบ atomic ตรวจ Turnstile ก่อนส่ง OTP Rate Limiting binding ต่อ IP กันการยิงถี่ (60 s) ตัวนับใน D1 จำกัด 5 ครั้ง/ชม. ต่ออีเมล และ 20 ครั้ง/ชม. ต่อ IP response เหมือนกันไม่ว่าอีเมลจะมีในระบบหรือไม่ | `apps/api/src/routes/auth.ts`, `apps/api/src/lib/turnstile.ts`, `apps/api/src/lib/rate-limit.ts`, `OTP_RATE` ใน `apps/api/wrangler.jsonc`, test `apps/api/test/auth.test.ts` |
+| S2 | session ถูกขโมยหรือปลอม | token สุ่ม เก็บเฉพาะ SHA-256 ใน `sessions` หมดอายุ 24 ชม. logout ลบแถวทิ้ง cookie `__Host-sid; HttpOnly; Secure; SameSite=Strict; Path=/` | `apps/api/src/lib/session.ts`, `apps/api/src/middleware/applicant-auth.ts`, `apps/api/src/routes/auth.ts` |
+| S3 | มีคนแอบอ้างเป็นเจ้าหน้าที่โดยส่ง `Cf-Access-Jwt-Assertion` ปลอม หรือเข้าถึง api โดยเลี่ยง Access | api ตรวจ Access JWT เองด้วย jose กับ `https://<team>/cdn-cgi/access/certs`: audience `ACCESS_AUD`, issuer คือ team domain, **ล็อก algorithm เป็น RS256** role มาจากตาราง `staff` (อีเมลตัวพิมพ์เล็ก) ผู้ที่ login ผ่าน Access ได้แต่ไม่มีแถวใน staff จะได้ 403 api ไม่มี URL สาธารณะ (`workers_dev: false`, `preview_urls: false`, ไม่มี routes) admin Worker อยู่หลัง Access ทั้งหมดและตั้ง `preview_urls: false` web proxy ลบ `cf-access-jwt-assertion` ที่ client ส่งมาทิ้ง | `apps/api/src/middleware/staff-auth.ts`, `apps/api/wrangler.jsonc`, `apps/admin/wrangler.jsonc`, `apps/web/worker/index.ts`, test `apps/api/test/staff-auth.test.ts` |
+| S4 | webhook การชำระเงินปลอม | HMAC-SHA256 ของ `timestamp + "." + body` ด้วย `WEBHOOK_SECRET` เปรียบเทียบแบบ constant time timestamp คลาดได้ ≤ 300 s นอกนั้นได้ 401 `BAD_SIGNATURE` / `STALE_WEBHOOK` และนับ metric `webhook_rejected` | `packages/shared/src/webhook.ts`, `apps/api/src/payments/mock-bank.ts`, `apps/api/src/routes/webhooks.ts`, tests `packages/shared/test/webhook.test.ts`, `apps/api/test/webhooks.test.ts` |
+| S5 | มีคนเรียก charge API ของ mock-bank โดยตรง | bearer `API_KEY` ทุก method เปรียบเทียบเป็น SHA-256 digest แบบ constant time ปุ่มจ่าย/replay ต้องมี `Origin` เป็น origin เดียวกัน | `apps/mock-bank/src/index.ts`, test `apps/mock-bank/test/bank.test.ts` |
+| **T — Tampering (แก้ไขข้อมูล)** | | | |
+| T1 | CSRF กับคำขอที่เปลี่ยนสถานะ | ตรวจ `Origin` แบบเข้มงวด: `WEB_ORIGIN` สำหรับ route ของผู้สมัคร และ `ADMIN_ORIGIN` สำหรับ `/api/admin/*` เสริมจาก `SameSite=Strict` | `apps/api/src/middleware/origin-check.ts` |
+| T2 | webhook ที่ถูกส่งซ้ำทำให้จ่ายหรือส่งอีเมลสองครั้ง | `webhook_events.event_id` เป็น unique การส่งซ้ำจึงได้ `DUPLICATE_EVENT` การ settle เป็น idempotent: ทุกการเขียนมี guard ด้วยสถานะ เงินที่เข้ามาหลัง QR หมดอายุยังรับได้ขณะใบสมัครยังเป็น `PENDING_PAYMENT` การจ่ายครั้งที่สองของใบที่จ่ายแล้วจะเป็น `DUPLICATE` พร้อม alert `DUPLICATE_PAYMENT` และ dashboard แสดงว่าต้องคืนเงิน | `apps/api/src/routes/webhooks.ts`, `apps/api/src/services/settle.ts`, tests `apps/api/test/webhooks.test.ts`, `apps/api/test/payments.test.ts` |
+| T3 | webhook ที่ยอดเงินหรือ reference ไม่ตรง | ตรวจยอดเงินและ ref กับแถว payment ถ้าไม่ตรง ระบบบันทึก alert และ metric `AMOUNT_MISMATCH` และไม่เปลี่ยนสถานะใด ๆ | `apps/api/src/services/settle.ts` |
+| T4 | ผู้สมัครแก้ใบสมัครหรือสลับไฟล์หลังส่ง หรือเปลี่ยนไปสาขาที่ค่าสมัครถูกกว่าหลังจ่ายแล้ว | แก้ไขและอัปโหลดได้เฉพาะ `DRAFT`/`RETURNED` นอกนั้นได้ 409 `NOT_EDITABLE` การเปลี่ยน `programId` ได้เฉพาะ `DRAFT` นอกนั้นได้ 409 `PROGRAM_LOCKED` (ใบที่ถูกตีกลับจึงเปลี่ยนสาขาโดยไม่จ่ายส่วนต่างไม่ได้) ทุกการเปลี่ยนสถานะผ่าน `transition()` ซึ่งตรวจ role และสถานะปัจจุบัน | `packages/shared/src/status.ts`, `apps/api/src/services/applications.ts`, `apps/api/src/routes/applications.ts`, `apps/api/src/routes/documents.ts`, test `apps/api/test/applications.test.ts` |
+| T5 | Injection | Zod ตรวจทุก body SQL ทั้งหมดใช้ bound parameters ผ่าน Drizzle หรือ `prepare().bind()` seed script ตรวจอีเมลและ quote SQL literal | `packages/shared/src/schemas.ts`, `apps/api/src/lib/body.ts`, `scripts/seed-sql.ts`, test `apps/api/test/seed.test.ts` |
+| T6 | ไฟล์ปลอมตัว (`.exe` เปลี่ยนชื่อเป็น `.pdf`) หรือไฟล์ใหญ่เกิน | ชนิดไฟล์ดูจาก magic bytes (JPEG/PNG/PDF) ที่อ่านจาก bytes แรกของ stream ไม่มีอะไรไปถึง R2 จนกว่าชนิดไฟล์จะผ่าน ขนาด ≤ 5 MB (413) object ตั้งชื่อเป็น `applications/{applicationId}/{uuid}` ไม่ใช้ชื่อไฟล์จาก client | `apps/api/src/routes/documents.ts`, test `apps/api/test/documents.test.ts` |
+| **R — Repudiation (ปฏิเสธการกระทำ)** | | | |
+| R1 | เจ้าหน้าที่หรือระบบทำอะไรไปแล้วปฏิเสธภายหลัง | `audit_logs` บันทึกผู้ทำ action entity ค่าก่อน/หลัง และเวลา ของทุก transition และทุกการกระทำของเจ้าหน้าที่ รวมถึง demo reset และการประกาศผล การแก้ใบสมัครของผู้สมัครบันทึกเป็น `APPLICATION_UPDATED` โดยเก็บเฉพาะชื่อ field ที่เปลี่ยน แอดมินอ่านได้ที่ "บันทึกการใช้งาน" | `apps/api/src/lib/audit.ts`, `apps/api/src/services/applications.ts`, `apps/api/src/routes/applications.ts`, `apps/api/src/routes/admin/audit.ts`, `apps/admin/src/routes/Audit.tsx` |
+| R2 | เจ้าหน้าที่ดูข้อมูลส่วนบุคคลโดยไม่มีร่องรอย | การเปิดหน้ารายละเอียดใบสมัครจะถอดรหัสเลขบัตรและเขียน audit `VIEW_PII` | `apps/api/src/routes/admin/applications.ts` |
+| **I — Information disclosure (ข้อมูลรั่วไหล)** | | | |
+| I1 | ฐานข้อมูลรั่วแล้วเห็นเลขบัตรประชาชน | AES-256-GCM กับ IV สุ่ม 12 bytes key อยู่ใน Workers Secrets (`PII_KEY`) การตรวจเลขซ้ำใช้ HMAC (`HASH_PEPPER`) ใน `national_id_hash` ผู้สมัครเห็นเลขบัตรแบบปิดบางส่วน | `apps/api/src/lib/crypto.ts`, `apps/api/src/services/applications.ts`, `packages/shared/src/national-id.ts`, test `apps/api/test/crypto.test.ts` |
+| I2 | ผู้สมัครอ่านใบสมัครหรือไฟล์ของคนอื่น | ทุก query ของผู้สมัครจำกัดด้วย `applicant_id` จาก session เอกสารส่งผ่าน api เท่านั้นหลังตรวจความเป็นเจ้าของหรือสิทธิ์เจ้าหน้าที่ ในรูป `content-disposition: attachment` | `apps/api/src/routes/applications.ts`, `apps/api/src/routes/documents.ts`, `apps/api/src/services/documents.ts`, test `apps/api/test/documents.test.ts` |
+| I3 | คนทั่วไปอ่านไฟล์ที่อัปโหลด | R2 bucket เป็น private: ไม่มี public bucket และไม่มี URL r2.dev ไฟล์เข้าถึงได้ผ่าน api เท่านั้น | `r2_buckets` ใน `apps/api/wrangler.jsonc`, README หัวข้อ "ตั้งค่า Cloudflare ตั้งแต่ศูนย์" |
+| I4 | ผู้สมัครเข้าถึง endpoint ของแอดมินผ่านเว็บสาธารณะ | web proxy ถอด percent-encoding ของ path จนหมด (สูงสุด 4 รอบ encoding ที่ผิดรูปได้ 400) แปลง `\` เป็น `/` ยุบ `//`, `.` และ `..` แปลงเป็นตัวพิมพ์เล็ก และตอบ 404 สำหรับ `/api/admin/**` รวมถึงแบบ matrix `admin;x` admin proxy ส่งต่อเฉพาะ `/api/admin/**` | `apps/web/worker/index.ts`, `apps/admin/worker/index.ts`, tests `apps/web/test/proxy.test.ts`, `apps/admin/test/proxy.test.ts` |
+| I5 | XSS, clickjacking, MIME sniffing | CSP เข้มงวดบน web (อนุญาตเฉพาะ origin ของ Turnstile) และ admin (`default-src 'self'`; `frame-ancestors 'none'`, `object-src 'none'`) พร้อม HSTS, `X-Content-Type-Options: nosniff`, Referrer-Policy และ `X-Frame-Options` static assets ได้ header ชุดเดียวกันผ่าน `dist/_headers` ที่ generate ขึ้น api ตั้ง header ของตัวเองด้วย หน้า HTML ของ mock-bank ไม่มี script (`script-src 'none'`) อนุญาต `<style>` ตัวเดียวด้วย SHA-256 hash ที่ตรงกันพอดี (ไม่ใช้ `'unsafe-inline'`) พร้อม `frame-ancestors 'none'`, `X-Frame-Options: DENY`, nosniff และ `Referrer-Policy: no-referrer` | `apps/web/worker/security-headers.ts`, `apps/admin/worker/security-headers.ts`, `apps/api/src/middleware/security-headers.ts`, `apps/mock-bank/src/security-headers.ts`, tests `apps/api/test/headers.test.ts`, `apps/mock-bank/test/bank.test.ts` |
+| I6 | ข้อมูลส่วนบุคคลใน log, metric, audit หรือ dead letter | request log เก็บแค่ route pattern, status, ms และ actor kind metric ไม่มีข้อมูลส่วนบุคคล audit ของการแก้ใบสมัครเก็บแค่ชื่อ field ไม่เก็บค่า dead letter ของ notification เก็บเฉพาะหัวเรื่อง ผู้รับแบบปิดบางส่วน (`a***@gmail.com`) และเวลา ไม่เก็บเนื้อหาซึ่งอาจมี OTP | `apps/api/src/middleware/request-id.ts`, `apps/api/src/lib/metrics.ts`, `apps/api/src/lib/notify.ts`, `apps/api/src/routes/applications.ts`, tests `apps/api/test/notify.test.ts`, `apps/api/test/applications.test.ts` |
+| I7 | secret หลุดเข้า repo | secret อยู่ใน Workers Secrets และ GitHub secrets เท่านั้น repo มี `.dev.vars.example` ที่เป็นค่าสำหรับ dev เท่านั้น และ `.dev.vars` อยู่ใน gitignore CI ใช้ `permissions: contents: read` และ `persist-credentials: false` | `apps/api/.dev.vars.example`, `apps/mock-bank/.dev.vars.example`, `.gitignore`, `.github/workflows/*.yml` |
+| **D — Denial of service (ทำให้ใช้งานไม่ได้)** | | | |
+| D1 | ยิง OTP อีเมล หรือคำขอถล่ม | Turnstile ร่วมกับ limit แบบ burst และรายชั่วโมง (S1) อีเมลส่งผ่าน queue ที่มี retry และ DLQ ขนาด DLQ แสดงบน dashboard และมี alert | `apps/api/src/routes/auth.ts`, `apps/api/src/lib/notify.ts`, `apps/api/src/cron/index.ts` |
+| D2 | ชนเพดาน CPU หรือ subrequest ของ Free plan | ไม่ใช้ password KDF upload แบบ stream QR วาดใน browser cron แต่ละรอบมีงบ call ตายตัว: 30 + 6 + 9 = 45 จาก 50 (สมมติว่า `writeDataPoint` ไม่นับเป็น subrequest ต้องตรวจบน staging ดู README) demo reset ลบ R2 ได้ไม่เกิน 10 หน้าต่อการกดหนึ่งครั้ง | `apps/api/src/cron/index.ts`, `apps/api/src/routes/admin/demo.ts` |
+| D3 | webhook หาย ทำให้ผู้สมัครที่จ่ายแล้วค้าง | cron reconcile payment ที่ PENDING และที่ EXPIRED ไม่เกิน 1 ชม. ผ่าน `getCharge` mock-bank retry การส่งจาก queue ของตัวเองแบบ backoff | `apps/api/src/cron/index.ts`, `apps/mock-bank/src/index.ts` |
+| **E — Elevation of privilege (ยกระดับสิทธิ์)** | | | |
+| E1 | ผู้ตรวจทำสิ่งที่เป็นสิทธิ์ของแอดมิน | ตรวจลำดับ role ทุก route: `staffAuth('admin')` คุมรอบ สาขา ประกาศผล demo inbox และ audit route ของ demo ต้องมี `DEMO_MODE === 'true'` ด้วย | `apps/api/src/middleware/staff-auth.ts`, `apps/api/src/routes/admin/index.ts`, `apps/api/src/routes/admin/common.ts`, test `apps/api/test/rounds.test.ts` |
+| E2 | ผู้สมัครสั่ง transition ที่สงวนไว้ให้เจ้าหน้าที่หรือระบบ | `transition()` ตรวจชนิดของผู้ทำในแต่ละ event เช่น `RETURN` เป็นของเจ้าหน้าที่เท่านั้น และ `RESUBMIT` เป็นของผู้สมัครเท่านั้น | `packages/shared/src/status.ts`, test `packages/shared/test/status.test.ts` |
+| E3 | จ่าย QR เก่าที่ไม่ได้ใช้หลังใบสมัครจ่ายแล้ว | เมื่อการชำระสำเร็จ charge พี่น้องที่ PENDING หรือ EXPIRED จะถูกยกเลิกที่ธนาคาร (mock-bank `POST /charges/:ref/cancel`) การจ่ายภายหลังจึงได้ 409 cron retry การยกเลิกที่ล้มเหลว | `apps/api/src/services/cancel-siblings.ts`, `apps/mock-bank/src/index.ts`, test `apps/api/test/cancel-siblings.test.ts` |
+| E4 | ใช้ pipeline deploy เป็นช่องโจมตี | workflow มีแค่ `contents: read` การ deploy production ต้องผ่าน environment `production` ที่มี required reviewers และรันจาก `main` เท่านั้น การตรวจ placeholder กัน deploy ที่ตั้งค่าไม่ครบ | `.github/workflows/deploy.yml`, `scripts/check-env-config.ts` |
 
 ## Preview URLs
 
-`preview_urls: false` is set only on **admin** (Access covers the main workers.dev hostname, not version
-preview hostnames) and **api** (no public URL at all). Preview URLs are left at the default (on) for:
+ตั้ง `preview_urls: false` เฉพาะบน **admin** (Access คุมแค่ hostname หลักของ workers.dev ไม่ครอบคลุม hostname ของ
+version preview) และ **api** (ไม่มี URL สาธารณะเลย) Worker ต่อไปนี้ปล่อย preview URL เป็นค่า default (เปิด):
 
-- **web**: public by design. A preview URL exposes nothing beyond the main site. The api still enforces
-  `WEB_ORIGIN` on mutations, so a preview origin cannot change data.
-- **mock-bank**: its charge API needs the bearer `API_KEY`. The pay and replay buttons need a same-origin
-  `Origin`, and it holds no real money or PII.
+- **web**: ตั้งใจให้เป็นสาธารณะ preview URL ไม่เปิดเผยอะไรเกินจากเว็บหลัก api ยังบังคับ `WEB_ORIGIN` กับคำขอที่เปลี่ยน
+  ข้อมูล origin ของ preview จึงแก้ข้อมูลไม่ได้
+- **mock-bank**: charge API ต้องใช้ bearer `API_KEY` ปุ่มจ่ายและ replay ต้องมี `Origin` เดียวกัน และไม่มีเงินจริงหรือ
+  ข้อมูลส่วนบุคคล
 
-## Known residual risks (accepted for the demo)
+## ความเสี่ยงที่เหลือและยอมรับไว้ (สำหรับ demo)
 
-- A new OTP request resets that email's attempt budget. The hourly per-email and per-IP limits bound this.
-- A third party who knows an applicant's email can use up its OTP tries, which locks that applicant out until
-  they request a new code. This is bounded by the same limits.
-- The admin **dev inbox** shows full email bodies, including OTPs, to admins. This is by design, because every
-  environment uses the simulated mailer. Only admins behind Access can open it.
-- The mock-bank's HTML UI is a public simulator without a CSP. It handles no real money or PII.
-- `PII_KEY` cannot be rotated in place: there is no re-encryption job. Rotating it means a demo reset.
-- Analytics Engine data is sampled and arrives late. Alerting therefore also uses D1 (DLQ) and live health probes.
+- การขอ OTP ใหม่จะรีเซ็ตจำนวนครั้งที่กรอกผิดได้ของอีเมลนั้น limit รายชั่วโมงต่ออีเมลและต่อ IP จำกัดเรื่องนี้ไว้
+- บุคคลที่สามที่รู้อีเมลของผู้สมัครสามารถกรอก OTP ผิดจนหมดสิทธิ์ ทำให้ผู้สมัครเข้าไม่ได้จนกว่าจะขอรหัสใหม่
+  ถูกจำกัดด้วย limit ชุดเดียวกัน
+- **dev inbox** ของแอดมินแสดงเนื้อหาอีเมลเต็ม รวมถึง OTP ให้แอดมินเห็น เป็นการออกแบบโดยตั้งใจ เพราะทุก environment
+  ใช้ระบบส่งอีเมลจำลอง เฉพาะแอดมินที่อยู่หลัง Access เท่านั้นที่เปิดได้
+- หน้า HTML ของ mock-bank เป็นตัวจำลองสาธารณะ (มี CSP แล้ว ดู I5) ไม่มีเงินจริงหรือข้อมูลส่วนบุคคล
+- `PII_KEY` เปลี่ยนแบบ in place ไม่ได้: ไม่มี job เข้ารหัสใหม่ การเปลี่ยน key หมายถึงต้อง demo reset
+- ข้อมูล Analytics Engine ถูก sample และมาช้า การแจ้งเตือนจึงใช้ D1 (DLQ) และ health probe สดด้วย
