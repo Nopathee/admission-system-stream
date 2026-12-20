@@ -1,16 +1,19 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link, useNavigate } from 'react-router';
 import QRCode from 'qrcode';
 import { formatBaht } from '@adm/shared';
 import { api, ApiError, type Application, type CreatedPayment } from '../api';
 import { errorText, formatDateTime } from '../text';
 import { Loading, Notice } from '../components/ui';
+import { isUnauthenticated, settledPayView } from '../logic';
 
 const POLL_MS = 3000;
 const MOCK_BANK_URL = (import.meta.env.VITE_MOCK_BANK_URL as string | undefined)?.replace(/\/+$/, '');
 
 type View =
   | { kind: 'loading' }
+  /** Re-fetching the application before deciding paid / expired / not payable (no timers run meanwhile). */
+  | { kind: 'checking' }
   | { kind: 'not-payable'; app: Application | null }
   | { kind: 'qr'; app: Application; qr: CreatedPayment; image: string }
   | { kind: 'expired'; app: Application; reason: 'expired' | 'failed' }
@@ -29,6 +32,14 @@ export function PayPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const navigate = useNavigate();
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const showQr = useCallback(async (app: Application) => {
     const qr = await api.createPayment(app.id);
@@ -36,6 +47,28 @@ export function PayPage() {
     setNow(Date.now());
     setView({ kind: 'qr', app, qr, image });
   }, []);
+
+  /**
+   * Re-fetches the application once and settles the view: moved past payment → paid; still
+   * PENDING_PAYMENT → the expired/failed notice (or not payable without a reason); 401 → /login.
+   */
+  const settle = useCallback(
+    async (reason: 'expired' | 'failed' | null) => {
+      setView({ kind: 'checking' });
+      try {
+        const fresh = await api.myApplication();
+        if (mounted.current) setView(settledPayView(fresh, reason));
+      } catch (e) {
+        if (!mounted.current) return;
+        if (isUnauthenticated(e)) navigate('/login', { replace: true });
+        else {
+          setError(errorText(e));
+          setView({ kind: 'loading' }); // only the error notice shows
+        }
+      }
+    },
+    [navigate],
+  );
 
   // Initial load: an open QR is created or reused (the api reuses a PENDING one with > 30 s left);
   // an expired/failed one waits for the applicant to ask for a new QR.
@@ -67,7 +100,7 @@ export function PayPage() {
     return () => clearInterval(t);
   }, [view.kind]);
 
-  // Poll payment status every 3 s while a QR is shown.
+  // Poll payment status every 3 s while a QR is shown. Leaving the 'qr' view (paid, checking, …) clears it.
   useEffect(() => {
     if (view.kind !== 'qr') return;
     const { app, qr } = view;
@@ -78,23 +111,32 @@ export function PayPage() {
         .then((p) => {
           if (!live) return;
           if (p.status === 'PAID') setView({ kind: 'paid', app });
-          else if (p.expiresAt === qr.expiresAt && p.status === 'FAILED') setView({ kind: 'expired', app, reason: 'failed' });
-          else if (p.expiresAt === qr.expiresAt && p.status === 'EXPIRED') setView({ kind: 'expired', app, reason: 'expired' });
+          // Our QR ended: the application may still have been paid another way (e.g. the reconcile cron).
+          else if (p.expiresAt === qr.expiresAt && (p.status === 'FAILED' || p.status === 'EXPIRED')) {
+            void settle(p.status === 'FAILED' ? 'failed' : 'expired');
+          }
         })
-        .catch(() => {
-          /* transient: keep polling */
+        .catch((e: unknown) => {
+          if (!live) return;
+          if (isUnauthenticated(e)) {
+            live = false;
+            clearInterval(t);
+            navigate('/login', { replace: true });
+          }
+          /* anything else is transient: keep polling */
         });
     }, POLL_MS);
     return () => {
       live = false;
       clearInterval(t);
     };
-  }, [view]);
+  }, [view, settle, navigate]);
 
+  // Local countdown reached 0: check once with the server before showing "expired" (it may have been paid).
   const secondsLeft = view.kind === 'qr' ? remaining(view.qr.expiresAt, now) : 0;
   useEffect(() => {
-    if (view.kind === 'qr' && secondsLeft === 0) setView({ kind: 'expired', app: view.app, reason: 'expired' });
-  }, [view, secondsLeft]);
+    if (view.kind === 'qr' && secondsLeft === 0) void settle('expired');
+  }, [view, secondsLeft, settle]);
 
   async function newQr(app: Application) {
     setError(null);
@@ -103,8 +145,7 @@ export function PayPage() {
       await showQr(app);
     } catch (e) {
       if (e instanceof ApiError && e.code === 'NOT_PAYABLE') {
-        const fresh = await api.myApplication().catch(() => null);
-        setView(fresh?.status === 'PAID' ? { kind: 'paid', app } : { kind: 'not-payable', app: fresh });
+        await settle(null);
       } else setError(errorText(e));
     } finally {
       setBusy(false);
@@ -115,7 +156,7 @@ export function PayPage() {
     <section className="card narrow center">
       <h1>ชำระค่าสมัคร</h1>
       {error && <Notice kind="error">{error}</Notice>}
-      {view.kind === 'loading' && !error && <Loading />}
+      {(view.kind === 'loading' || view.kind === 'checking') && !error && <Loading />}
 
       {view.kind === 'not-payable' && (
         <>

@@ -1,6 +1,5 @@
 import type { ApplicationStatus } from '@adm/shared';
-import type { PaymentStatus } from './api';
-import { ApiError } from './api';
+import { ApiError, type PaymentStatus } from './api-types';
 
 /** Thai labels for application statuses. */
 export const STATUS_LABEL: Record<ApplicationStatus, string> = {
@@ -47,10 +46,12 @@ const ERROR_TEXT: Record<string, string> = {
   NOT_PAYABLE: 'ใบสมัครนี้ไม่อยู่ในขั้นชำระเงิน',
   DEADLINE_PASSED: 'เลยกำหนดยืนยันสิทธิ์แล้ว',
   INVALID_TRANSITION: 'ทำรายการนี้กับใบสมัครในสถานะปัจจุบันไม่ได้',
+  PROGRAM_LOCKED: 'เปลี่ยนสาขาไม่ได้หลังส่งใบสมัครแล้ว',
 };
 
 export function errorText(e: unknown): string {
-  if (e instanceof ApiError) return ERROR_TEXT[e.code] ?? 'เกิดข้อผิดพลาด กรุณาลองใหม่อีกครั้ง';
+  // Own keys only: a code such as "toString" must not resolve to an Object.prototype member.
+  if (e instanceof ApiError && Object.hasOwn(ERROR_TEXT, e.code)) return ERROR_TEXT[e.code]!;
   return 'เกิดข้อผิดพลาด กรุณาลองใหม่อีกครั้ง';
 }
 

@@ -1,4 +1,5 @@
-import { EDITABLE_STATUSES, type ApplicationInput, type ApplicationStatus, type RoundPhase } from '@adm/shared';
+import { EDITABLE_STATUSES, type ApplicationInput, type ApplicationStatus } from '@adm/shared';
+import { ApiError, type Application, type CreatedPayment, type DocumentKind, type LatestPayment, type Program, type Round } from './api-types';
 
 /**
  * Typed client for the api Worker, reached same-origin through the web Worker's /api/* proxy.
@@ -6,52 +7,8 @@ import { EDITABLE_STATUSES, type ApplicationInput, type ApplicationStatus, type 
  * (those views are not exported from @adm/shared).
  */
 
-export type Program = { id: string; faculty: string; name: string; feeSatang: number; seats: number };
-
-export type Round = {
-  id: string;
-  name: string;
-  phase: RoundPhase;
-  opensAt: string;
-  closesAt: string;
-  announceAt: string;
-  confirmDeadline: string;
-};
-
-export type DocumentKind = 'PHOTO' | 'TRANSCRIPT';
-export type PaymentStatus = 'PENDING' | 'PAID' | 'EXPIRED' | 'FAILED' | 'DUPLICATE';
-
-/** GET /api/applications/mine, POST/PATCH /api/applications… (applicationView in the api). */
-export type Application = {
-  id: string;
-  code: string;
-  status: ApplicationStatus;
-  program: { id: string; faculty: string; name: string } | null;
-  fee: number;
-  firstName: string;
-  lastName: string;
-  nationalIdMasked: string | null;
-  phone: string;
-  documents: { kind: DocumentKind; mime: string; size: number }[];
-  result?: 'ADMIT' | 'REJECT';
-  returnComment?: string;
-  latestPayment?: { ref: string; status: PaymentStatus; amountSatang: number; expiresAt: string; paidAt: string | null };
-};
-
-/** POST /api/applications/:id/payments */
-export type CreatedPayment = { paymentId: string; qrPayload: string; amountSatang: number; expiresAt: string; status: PaymentStatus };
-/** GET /api/applications/:id/payments/latest */
-export type LatestPayment = { status: PaymentStatus; expiresAt: string; amountSatang: number };
-
-export class ApiError extends Error {
-  constructor(
-    public readonly status: number,
-    public readonly code: string,
-  ) {
-    super(code);
-    this.name = 'ApiError';
-  }
-}
+export { ApiError } from './api-types';
+export type { Application, CreatedPayment, DocumentKind, LatestPayment, PaymentStatus, Program, Round } from './api-types';
 
 async function request<T>(method: string, path: string, body?: unknown, raw?: { body: Blob; type: string }): Promise<T> {
   const headers: Record<string, string> = { accept: 'application/json' };

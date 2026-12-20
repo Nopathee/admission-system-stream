@@ -4,22 +4,9 @@ import { formatBaht, type ApplicationStatus } from '@adm/shared';
 import { api, type Application, type Round } from '../api';
 import { PAYMENT_STATUS_LABEL, STATUS_LABEL, errorText, formatDateTime } from '../text';
 import { Loading, Notice } from '../components/ui';
+import { timelineClasses, timelineStep } from '../logic';
 
 const TIMELINE = ['กรอกใบสมัคร', 'ชำระค่าสมัคร', 'ตรวจเอกสาร', 'ประกาศผล', 'ยืนยันสิทธิ์'] as const;
-
-/** Where each status sits on the timeline; `problem` marks a step that ended badly or needs the applicant. */
-const POSITION: Record<ApplicationStatus, { step: number; state: 'current' | 'problem' | 'done' }> = {
-  DRAFT: { step: 0, state: 'current' },
-  PENDING_PAYMENT: { step: 1, state: 'current' },
-  PAID: { step: 2, state: 'current' },
-  UNDER_REVIEW: { step: 2, state: 'current' },
-  RETURNED: { step: 2, state: 'problem' },
-  VERIFIED: { step: 3, state: 'current' },
-  ADMITTED: { step: 4, state: 'current' },
-  REJECTED: { step: 3, state: 'problem' },
-  CONFIRMED: { step: 4, state: 'done' },
-  FORFEITED: { step: 4, state: 'problem' },
-};
 
 const HINT: Record<ApplicationStatus, string> = {
   DRAFT: 'กรอกข้อมูลและแนบเอกสารให้ครบ แล้วส่งใบสมัคร',
@@ -34,22 +21,21 @@ const HINT: Record<ApplicationStatus, string> = {
   FORFEITED: 'สละสิทธิ์แล้ว',
 };
 
-function Timeline({ status }: { status: ApplicationStatus }) {
-  const pos = POSITION[status];
+function Timeline({ app }: { app: Application }) {
+  const { status } = app;
+  const step = timelineStep(status);
+  const classes = timelineClasses(app);
   return (
     <ol className="timeline">
-      {TIMELINE.map((label, i) => {
-        const cls = i < pos.step ? 'done' : i === pos.step ? pos.state : 'todo';
-        return (
-          <li key={label} className={cls} aria-current={i === pos.step ? 'step' : undefined}>
-            <span className="dot" aria-hidden="true" />
-            <div>
-              <div className="tl-label">{label}</div>
-              {i === pos.step && <div className="tl-sub">{STATUS_LABEL[status]} — {HINT[status]}</div>}
-            </div>
-          </li>
-        );
-      })}
+      {TIMELINE.map((label, i) => (
+        <li key={label} className={classes[i]} aria-current={i === step ? 'step' : undefined}>
+          <span className="dot" aria-hidden="true" />
+          <div>
+            <div className="tl-label">{label}</div>
+            {i === step && <div className="tl-sub">{STATUS_LABEL[status]} — {HINT[status]}</div>}
+          </div>
+        </li>
+      ))}
     </ol>
   );
 }
@@ -124,7 +110,7 @@ export function StatusPage() {
           <p className="pre">{app.returnComment}</p>
         </Notice>
       )}
-      <Timeline status={app.status} />
+      <Timeline app={app} />
       <div className="actions">
         <NextAction app={app} />
       </div>

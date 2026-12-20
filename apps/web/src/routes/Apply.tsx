@@ -4,6 +4,7 @@ import { applicationInputSchema, formatBaht, type ApplicationInput } from '@adm/
 import { api, isEditable, type Application, type DocumentKind, type Program, type Round } from '../api';
 import { errorText } from '../text';
 import { Field, Loading, Notice } from '../components/ui';
+import { editableApplication, programLocked } from '../logic';
 
 const STEPS = ['ข้อมูลส่วนตัว', 'เลือกสาขา', 'แนบเอกสาร'] as const;
 
@@ -69,9 +70,10 @@ export function ApplyPage() {
     Promise.all([api.currentRound(), api.programs(), api.myApplication()])
       .then(([round, programs, mine]) => {
         if (!live) return;
+        const current = editableApplication(mine, round);
         setLoaded({ round, programs });
-        setApp(mine);
-        setForm(fromApp(mine));
+        setApp(current);
+        setForm(fromApp(current));
       })
       .catch((e: unknown) => live && setLoadError(e));
     return () => {
@@ -92,6 +94,7 @@ export function ApplyPage() {
   }
 
   const hasStoredId = !!app?.nationalIdMasked;
+  const locked = programLocked(app);
   const set = (k: keyof Form) => (e: ChangeEvent<HTMLInputElement>) => setForm((f) => ({ ...f, [k]: e.target.value }));
 
   /** Creates the draft (POST) or saves changes (PATCH). Returns the saved application, or null on failure. */
@@ -107,15 +110,17 @@ export function ApplyPage() {
       return null;
     }
     const nationalId = form.nationalId.replace(/[\s-]/g, '');
-    const base = { firstName: form.firstName.trim(), lastName: form.lastName.trim(), phone: form.phone.trim(), programId: form.programId };
+    const person = { firstName: form.firstName.trim(), lastName: form.lastName.trim(), phone: form.phone.trim() };
     setBusy(true);
     try {
       let saved: Application;
       if (app) {
-        const patch: Partial<ApplicationInput> = nationalId ? { ...base, nationalId } : base;
+        // The program is fixed after the first submit (api: PROGRAM_LOCKED): don't send it back then.
+        const fields: Partial<ApplicationInput> = locked ? person : { ...person, programId: form.programId };
+        const patch: Partial<ApplicationInput> = nationalId ? { ...fields, nationalId } : fields;
         saved = await api.updateApplication(app.id, patch);
       } else {
-        saved = await api.createApplication({ ...base, nationalId });
+        saved = await api.createApplication({ ...person, programId: form.programId, nationalId });
       }
       setApp(saved);
       setForm(fromApp(saved));
@@ -227,13 +232,26 @@ export function ApplyPage() {
       )}
 
       {step === 1 && (
-        <fieldset className="programs">
+        <fieldset className="programs" disabled={locked}>
           <legend>เลือกสาขาที่ต้องการสมัคร</legend>
+          {locked && <Notice>เปลี่ยนสาขาไม่ได้หลังส่งใบสมัครแล้ว</Notice>}
           {errors.programId && <span className="field-error">{errors.programId}</span>}
           {loaded.programs.length === 0 && <p className="muted">ยังไม่มีสาขาที่เปิดรับสมัคร</p>}
+          {locked && app?.program && !selectedProgram && (
+            <p>
+              {app.program.name} <span className="muted">{app.program.faculty}</span>
+            </p>
+          )}
           {loaded.programs.map((p) => (
             <label key={p.id} className={`program ${form.programId === p.id ? 'selected' : ''}`}>
-              <input type="radio" name="program" value={p.id} checked={form.programId === p.id} onChange={() => setForm((f) => ({ ...f, programId: p.id }))} />
+              <input
+                type="radio"
+                name="program"
+                value={p.id}
+                checked={form.programId === p.id}
+                disabled={locked}
+                onChange={() => setForm((f) => ({ ...f, programId: p.id }))}
+              />
               <span className="program-body">
                 <span className="program-name">{p.name}</span>
                 <span className="muted">{p.faculty}</span>
