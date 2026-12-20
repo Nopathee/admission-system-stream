@@ -43,7 +43,7 @@ for (const app of APPS) {
   walk(block, '');
 }
 if (missing > 0) {
-  console.error(`\n${missing} value(s) for env "${env}" still need filling in (see README "Cloudflare setup from zero").`);
+  console.error(`\n${missing} value(s) for env "${env}" still need filling in (see README "ตั้งค่า Cloudflare ตั้งแต่ศูนย์").`);
   process.exit(1);
 }
 console.log(`wrangler.jsonc env.${env}: no placeholders left in ${APPS.join(', ')}`);
