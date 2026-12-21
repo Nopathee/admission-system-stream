@@ -49,10 +49,11 @@ jobs:
         run: pnpm --filter @adm/mock-bank exec wrangler d1 migrations apply admission-bank-staging --remote --env staging
 
       # Order: api first (web/admin bind to it), then mock-bank, then the two front doors.
-      - name: Deploy api
-        run: pnpm --filter @adm/api exec wrangler deploy --env staging
+      # mock-bank first: api has a service binding to it, and the first deploy fails if it does not exist yet
       - name: Deploy mock-bank
         run: pnpm --filter @adm/mock-bank exec wrangler deploy --env staging
+      - name: Deploy api
+        run: pnpm --filter @adm/api exec wrangler deploy --env staging
 
       - name: Build web
         env:
@@ -98,10 +99,11 @@ jobs:
       - name: D1 migrations (mock-bank)
         run: pnpm --filter @adm/mock-bank exec wrangler d1 migrations apply admission-bank-production --remote --env production
 
-      - name: Deploy api
-        run: pnpm --filter @adm/api exec wrangler deploy --env production
+      # mock-bank first: api has a service binding to it, and the first deploy fails if it does not exist yet
       - name: Deploy mock-bank
         run: pnpm --filter @adm/mock-bank exec wrangler deploy --env production
+      - name: Deploy api
+        run: pnpm --filter @adm/api exec wrangler deploy --env production
 
       - name: Build web
         env:

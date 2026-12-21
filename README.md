@@ -281,8 +281,8 @@ push เข้า `main` จะ deploy staging การสั่ง workflow �
 # deploy (or let deploy.yml do it) — same order as CI
 pnpm --filter @adm/api       exec wrangler d1 migrations apply admission-<env> --remote --env <env>
 pnpm --filter @adm/mock-bank exec wrangler d1 migrations apply admission-bank-<env> --remote --env <env>
+pnpm --filter @adm/mock-bank exec wrangler deploy --env <env>   # mock-bank ก่อน api เพราะ api มี service binding ไปหา
 pnpm --filter @adm/api       exec wrangler deploy --env <env>
-pnpm --filter @adm/mock-bank exec wrangler deploy --env <env>
 VITE_TURNSTILE_SITE_KEY=… VITE_MOCK_BANK_URL=… pnpm --filter @adm/web build
 pnpm --filter @adm/web       exec wrangler deploy --env <env>
 pnpm --filter @adm/admin build && pnpm --filter @adm/admin exec wrangler deploy --env <env>
