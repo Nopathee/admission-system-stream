@@ -44,23 +44,23 @@
     "staging": {
       "vars": {
         "ENVIRONMENT": "staging",
-        "WEB_ORIGIN": "<fill-in: https://admission-web-staging.<workers-subdomain>.workers.dev>",
-        "ADMIN_ORIGIN": "<fill-in: https://admission-admin-staging.<workers-subdomain>.workers.dev>",
+        "WEB_ORIGIN": "https://admission-web-staging.nopathee-chan.workers.dev",
+        "ADMIN_ORIGIN": "https://admission-admin-staging.nopathee-chan.workers.dev",
         "DEMO_MODE": "true",
         "PROMPTPAY_BILLER_ID": "010556999999901",
         "PAYMENT_TTL_MINUTES": "15",
         "OTP_TTL_MINUTES": "5",
-        "ALERT_EMAIL": "<fill-in: alert recipient email (value from user)>",
+        "ALERT_EMAIL": "nopatheechanin@gmail.com",
         "ACCESS_TEAM_DOMAIN": "<fill-in: <team>.cloudflareaccess.com>",
         "ACCESS_AUD": "<fill-in: AUD tag of the Access app on admission-admin-staging>",
-        "CF_ACCOUNT_ID": "<fill-in: Cloudflare account id>",
+        "CF_ACCOUNT_ID": "137dda9a0a8ef1d842a22bc4aea2291a",
         "AE_DATASET": "admission_metrics_staging"
       },
       "d1_databases": [
-        { "binding": "DB", "database_name": "admission-staging", "database_id": "<fill-in: id from `wrangler d1 create admission-staging`>", "migrations_dir": "migrations" }
+        { "binding": "DB", "database_name": "admission-staging", "database_id": "6487e274-ce33-451e-960d-18dfa4293bf7", "migrations_dir": "migrations" }
       ],
       "r2_buckets": [{ "binding": "FILES", "bucket_name": "admission-files-staging" }],
-      "kv_namespaces": [{ "binding": "CACHE", "id": "<fill-in: id from `wrangler kv namespace create admission-cache-staging`>" }],
+      "kv_namespaces": [{ "binding": "CACHE", "id": "d0b5e2146f254fe3b01ce665e25e3080" }],
       "queues": {
         "producers": [{ "binding": "NOTIFY_QUEUE", "queue": "notifications-staging" }],
         "consumers": [

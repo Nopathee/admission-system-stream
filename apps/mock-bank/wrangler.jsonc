@@ -26,10 +26,10 @@
       "vars": {
         "ENVIRONMENT": "staging",
         "BILLER_ID": "010556999999901",
-        "WEBHOOK_URL": "<fill-in: https://admission-web-staging.<workers-subdomain>.workers.dev/api/webhooks/mock-bank>"
+        "WEBHOOK_URL": "https://admission-web-staging.nopathee-chan.workers.dev/api/webhooks/mock-bank"
       },
       "d1_databases": [
-        { "binding": "DB", "database_name": "admission-bank-staging", "database_id": "<fill-in: id from `wrangler d1 create admission-bank-staging`>", "migrations_dir": "migrations" }
+        { "binding": "DB", "database_name": "admission-bank-staging", "database_id": "9b522932-1464-493d-a1b8-a0292772ad91", "migrations_dir": "migrations" }
       ],
       "queues": {
         "producers": [{ "binding": "WEBHOOK_JOBS", "queue": "webhook-jobs-staging" }],
