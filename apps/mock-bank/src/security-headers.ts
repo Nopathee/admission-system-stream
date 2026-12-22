@@ -31,6 +31,7 @@ export async function htmlSecurityHeaders(): Promise<Record<string, string>> {
     'content-security-policy': csp,
     'x-frame-options': 'DENY',
     'x-content-type-options': 'nosniff',
-    'referrer-policy': 'no-referrer',
+    // 'no-referrer' would make browsers send `Origin: null` on our own form posts, and the pay/replay guard rejects that.
+    'referrer-policy': 'same-origin',
   };
 }

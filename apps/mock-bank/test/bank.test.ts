@@ -328,7 +328,8 @@ describe('UI', () => {
       expect(csp).not.toContain('unsafe-inline');
       expect(res.headers.get('x-frame-options')).toBe('DENY');
       expect(res.headers.get('x-content-type-options')).toBe('nosniff');
-      expect(res.headers.get('referrer-policy')).toBe('no-referrer');
+      // Not 'no-referrer': browsers then send `Origin: null` on the page's own form posts, which the same-origin guard rejects.
+      expect(res.headers.get('referrer-policy')).toBe('same-origin');
     }
   });
 });
