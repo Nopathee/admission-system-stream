@@ -1,0 +1,722 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_CLOUDFLARE_AE",
+      "label": "Cloudflare Analytics Engine",
+      "type": "datasource",
+      "pluginId": "vertamedia-clickhouse-datasource",
+      "pluginName": "Altinity plugin for ClickHouse"
+    }
+  ],
+  "__requires": [
+    {
+      "type": "datasource",
+      "id": "vertamedia-clickhouse-datasource",
+      "name": "Altinity plugin for ClickHouse",
+      "version": "3.0.0"
+    }
+  ],
+  "title": "Admission System · staging",
+  "uid": "admission-staging",
+  "tags": [
+    "admission",
+    "cloudflare"
+  ],
+  "timezone": "browser",
+  "refresh": "1m",
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "schemaVersion": 39,
+  "editable": true,
+  "templating": {
+    "list": [
+      {
+        "name": "dataset",
+        "label": "Dataset",
+        "type": "constant",
+        "query": "admission_metrics_staging",
+        "hide": 2
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "SLO · 30 วัน (availability 99.9%, latency p95 500 ms)",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 2,
+      "title": "Availability (SLI)",
+      "description": "สัดส่วนคำขอที่ไม่ตอบ 5xx เป้าหมาย 99.9%",
+      "type": "stat",
+      "datasource": {
+        "type": "vertamedia-clickhouse-datasource",
+        "uid": "${DS_CLOUDFLARE_AE}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "vertamedia-clickhouse-datasource",
+            "uid": "${DS_CLOUDFLARE_AE}"
+          },
+          "query": "SELECT 100 - 100 * SUM(IF(double2 >= 500, _sample_interval, 0)) / SUM(_sample_interval) AS availability FROM ${dataset} WHERE $timeFilter AND index1 = 'request'",
+          "rawQuery": true,
+          "format": "table",
+          "dateTimeType": "DATETIME",
+          "dateTimeColDataType": "timestamp",
+          "round": "0s",
+          "intervalFactor": 1
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 3,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 99.9
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {},
+      "timeFrom": "30d"
+    },
+    {
+      "id": 3,
+      "title": "Error budget ที่เหลือ",
+      "description": "100% = ยังไม่ใช้เลย ต่ำกว่า 0 = หลุด SLO",
+      "type": "stat",
+      "datasource": {
+        "type": "vertamedia-clickhouse-datasource",
+        "uid": "${DS_CLOUDFLARE_AE}"
+      },
+      "gridPos": {
+        "x": 6,
+        "y": 1,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "vertamedia-clickhouse-datasource",
+            "uid": "${DS_CLOUDFLARE_AE}"
+          },
+          "query": "SELECT 100 - 100 * (SUM(IF(double2 >= 500, _sample_interval, 0)) / SUM(_sample_interval)) / 0.001 AS budget_left FROM ${dataset} WHERE $timeFilter AND index1 = 'request'",
+          "rawQuery": true,
+          "format": "table",
+          "dateTimeType": "DATETIME",
+          "dateTimeColDataType": "timestamp",
+          "round": "0s",
+          "intervalFactor": 1
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0
+              },
+              {
+                "color": "green",
+                "value": 25
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {},
+      "timeFrom": "30d"
+    },
+    {
+      "id": 4,
+      "title": "Burn rate (1 ชม.)",
+      "description": "1 = ใช้ budget พอดีกรอบ 30 วัน ตั้งแต่ 14.4 ขึ้นไป = ระดับที่ Google SRE Workbook ใช้แจ้งเตือนด่วน",
+      "type": "stat",
+      "datasource": {
+        "type": "vertamedia-clickhouse-datasource",
+        "uid": "${DS_CLOUDFLARE_AE}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 1,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "vertamedia-clickhouse-datasource",
+            "uid": "${DS_CLOUDFLARE_AE}"
+          },
+          "query": "SELECT (SUM(IF(double2 >= 500, _sample_interval, 0)) / SUM(_sample_interval)) / 0.001 AS burn_rate FROM ${dataset} WHERE $timeFilter AND index1 = 'request'",
+          "rawQuery": true,
+          "format": "table",
+          "dateTimeType": "DATETIME",
+          "dateTimeColDataType": "timestamp",
+          "round": "0s",
+          "intervalFactor": 1
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 14.4
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {},
+      "timeFrom": "1h"
+    },
+    {
+      "id": 5,
+      "title": "Latency p95",
+      "description": "เป้าหมายไม่เกิน 500 ms",
+      "type": "stat",
+      "datasource": {
+        "type": "vertamedia-clickhouse-datasource",
+        "uid": "${DS_CLOUDFLARE_AE}"
+      },
+      "gridPos": {
+        "x": 18,
+        "y": 1,
+        "w": 6,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "vertamedia-clickhouse-datasource",
+            "uid": "${DS_CLOUDFLARE_AE}"
+          },
+          "query": "SELECT quantileExactWeighted(0.95)(double1, _sample_interval) AS p95_ms FROM ${dataset} WHERE $timeFilter AND index1 = 'request'",
+          "rawQuery": true,
+          "format": "table",
+          "dateTimeType": "DATETIME",
+          "dateTimeColDataType": "timestamp",
+          "round": "0s",
+          "intervalFactor": 1
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 500
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {},
+      "timeFrom": "30d"
+    },
+    {
+      "id": 6,
+      "type": "row",
+      "title": "Golden Signals (traffic, errors, latency, saturation)",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 7,
+      "title": "Traffic: คำขอตาม status",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "vertamedia-clickhouse-datasource",
+        "uid": "${DS_CLOUDFLARE_AE}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 6,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "vertamedia-clickhouse-datasource",
+            "uid": "${DS_CLOUDFLARE_AE}"
+          },
+          "query": "SELECT $timeSeries AS t, SUM(IF(double2 < 400, _sample_interval, 0)) AS ok_2xx_3xx, SUM(IF(double2 >= 400 AND double2 < 500, _sample_interval, 0)) AS client_4xx, SUM(IF(double2 >= 500, _sample_interval, 0)) AS server_5xx FROM ${dataset} WHERE $timeFilter AND index1 = 'request' GROUP BY t ORDER BY t",
+          "rawQuery": true,
+          "format": "time_series",
+          "dateTimeType": "DATETIME",
+          "dateTimeColDataType": "timestamp",
+          "round": "0s",
+          "intervalFactor": 1
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 8,
+      "title": "Errors: error rate 5xx",
+      "description": "เส้นแดง 5% = เกณฑ์ alert ในตัวระบบ",
+      "type": "timeseries",
+      "datasource": {
+        "type": "vertamedia-clickhouse-datasource",
+        "uid": "${DS_CLOUDFLARE_AE}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 6,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "vertamedia-clickhouse-datasource",
+            "uid": "${DS_CLOUDFLARE_AE}"
+          },
+          "query": "SELECT $timeSeries AS t, 100 * SUM(IF(double2 >= 500, _sample_interval, 0)) / SUM(_sample_interval) AS error_rate FROM ${dataset} WHERE $timeFilter AND index1 = 'request' GROUP BY t ORDER BY t",
+          "rawQuery": true,
+          "format": "time_series",
+          "dateTimeType": "DATETIME",
+          "dateTimeColDataType": "timestamp",
+          "round": "0s",
+          "intervalFactor": 1
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 5
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 9,
+      "title": "Latency: p50 / p95 / p99",
+      "description": "เส้นแดง = เป้าหมาย p95 500 ms",
+      "type": "timeseries",
+      "datasource": {
+        "type": "vertamedia-clickhouse-datasource",
+        "uid": "${DS_CLOUDFLARE_AE}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 14,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "vertamedia-clickhouse-datasource",
+            "uid": "${DS_CLOUDFLARE_AE}"
+          },
+          "query": "SELECT $timeSeries AS t, quantileExactWeighted(0.5)(double1, _sample_interval) AS p50, quantileExactWeighted(0.95)(double1, _sample_interval) AS p95, quantileExactWeighted(0.99)(double1, _sample_interval) AS p99 FROM ${dataset} WHERE $timeFilter AND index1 = 'request' GROUP BY t ORDER BY t",
+          "rawQuery": true,
+          "format": "time_series",
+          "dateTimeType": "DATETIME",
+          "dateTimeColDataType": "timestamp",
+          "round": "0s",
+          "intervalFactor": 1
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 500
+              }
+            ]
+          },
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 10,
+      "title": "Saturation (ตัวแทน): เวลาที่งาน cron ใช้",
+      "description": "ระบบยังไม่ได้เก็บ CPU และโควตาของ Workers ตรงๆ จึงใช้เวลาของงาน cron แทน",
+      "type": "timeseries",
+      "datasource": {
+        "type": "vertamedia-clickhouse-datasource",
+        "uid": "${DS_CLOUDFLARE_AE}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 14,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "vertamedia-clickhouse-datasource",
+            "uid": "${DS_CLOUDFLARE_AE}"
+          },
+          "query": "SELECT $timeSeries AS t, max(double1) AS max_ms, SUM(_sample_interval * double1) / SUM(_sample_interval) AS avg_ms FROM ${dataset} WHERE $timeFilter AND index1 = 'cron_run' GROUP BY t ORDER BY t",
+          "rawQuery": true,
+          "format": "time_series",
+          "dateTimeType": "DATETIME",
+          "dateTimeColDataType": "timestamp",
+          "round": "0s",
+          "intervalFactor": 1
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 11,
+      "type": "row",
+      "title": "RED ต่อ route (rate, errors, duration)",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 22,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 12,
+      "title": "แยกตาม route",
+      "description": "",
+      "type": "table",
+      "datasource": {
+        "type": "vertamedia-clickhouse-datasource",
+        "uid": "${DS_CLOUDFLARE_AE}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 23,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "vertamedia-clickhouse-datasource",
+            "uid": "${DS_CLOUDFLARE_AE}"
+          },
+          "query": "SELECT blob2 AS route, SUM(_sample_interval) AS requests, SUM(IF(double2 >= 500, _sample_interval, 0)) AS errors_5xx, quantileExactWeighted(0.95)(double1, _sample_interval) AS p95_ms FROM ${dataset} WHERE $timeFilter AND index1 = 'request' GROUP BY route ORDER BY requests DESC LIMIT 20",
+          "rawQuery": true,
+          "format": "table",
+          "dateTimeType": "DATETIME",
+          "dateTimeColDataType": "timestamp",
+          "round": "0s",
+          "intervalFactor": 1
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 13,
+      "type": "row",
+      "title": "ธุรกิจ: การสมัครและชำระเงิน",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 31,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 14,
+      "title": "ขอ OTP → ส่งใบ → จ่ายสำเร็จ",
+      "description": "",
+      "type": "timeseries",
+      "datasource": {
+        "type": "vertamedia-clickhouse-datasource",
+        "uid": "${DS_CLOUDFLARE_AE}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "vertamedia-clickhouse-datasource",
+            "uid": "${DS_CLOUDFLARE_AE}"
+          },
+          "query": "SELECT $timeSeries AS t, SUM(IF(index1 = 'otp_requested', _sample_interval, 0)) AS otp_requested, SUM(IF(index1 = 'application_submitted', _sample_interval, 0)) AS submitted, SUM(IF(index1 = 'payment_paid', _sample_interval, 0)) AS paid FROM ${dataset} WHERE $timeFilter GROUP BY t ORDER BY t",
+          "rawQuery": true,
+          "format": "time_series",
+          "dateTimeType": "DATETIME",
+          "dateTimeColDataType": "timestamp",
+          "round": "0s",
+          "intervalFactor": 1
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 15,
+      "title": "เหตุการณ์ชำระเงิน",
+      "description": "expired_runs = จำนวนรอบ cron ที่มี QR หมดอายุ ไม่ใช่จำนวน QR",
+      "type": "timeseries",
+      "datasource": {
+        "type": "vertamedia-clickhouse-datasource",
+        "uid": "${DS_CLOUDFLARE_AE}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "vertamedia-clickhouse-datasource",
+            "uid": "${DS_CLOUDFLARE_AE}"
+          },
+          "query": "SELECT $timeSeries AS t, SUM(IF(index1 = 'payment_created', _sample_interval, 0)) AS created, SUM(IF(index1 = 'payment_paid', _sample_interval, 0)) AS paid, SUM(IF(index1 = 'payment_expired', _sample_interval, 0)) AS expired_runs, SUM(IF(index1 = 'payment_duplicate', _sample_interval, 0)) AS duplicate, SUM(IF(index1 = 'payment_failed', _sample_interval, 0)) AS failed, SUM(IF(index1 = 'payment_amount_mismatch', _sample_interval, 0)) AS amount_mismatch FROM ${dataset} WHERE $timeFilter GROUP BY t ORDER BY t",
+          "rawQuery": true,
+          "format": "time_series",
+          "dateTimeType": "DATETIME",
+          "dateTimeColDataType": "timestamp",
+          "round": "0s",
+          "intervalFactor": 1
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 16,
+      "type": "row",
+      "title": "ความปลอดภัย คิว และ cron",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 24,
+        "h": 1
+      },
+      "panels": []
+    },
+    {
+      "id": 17,
+      "title": "สัญญาณที่ต้องดู",
+      "description": "ตารางว่าง = ไม่มีเหตุการณ์ในช่วงเวลานี้",
+      "type": "table",
+      "datasource": {
+        "type": "vertamedia-clickhouse-datasource",
+        "uid": "${DS_CLOUDFLARE_AE}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 41,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "vertamedia-clickhouse-datasource",
+            "uid": "${DS_CLOUDFLARE_AE}"
+          },
+          "query": "SELECT index1 AS event, blob3 AS label, SUM(_sample_interval) AS n FROM ${dataset} WHERE $timeFilter AND index1 IN ('otp_failed', 'webhook_rejected', 'queue_dead_letter', 'email_enqueue_failed') GROUP BY event, label ORDER BY n DESC",
+          "rawQuery": true,
+          "format": "table",
+          "dateTimeType": "DATETIME",
+          "dateTimeColDataType": "timestamp",
+          "round": "0s",
+          "intervalFactor": 1
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {}
+    },
+    {
+      "id": 18,
+      "title": "งาน cron",
+      "description": "",
+      "type": "table",
+      "datasource": {
+        "type": "vertamedia-clickhouse-datasource",
+        "uid": "${DS_CLOUDFLARE_AE}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 41,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "vertamedia-clickhouse-datasource",
+            "uid": "${DS_CLOUDFLARE_AE}"
+          },
+          "query": "SELECT blob3 AS job, SUM(_sample_interval) AS runs, SUM(_sample_interval * double1) / SUM(_sample_interval) AS avg_ms, max(double1) AS max_ms FROM ${dataset} WHERE $timeFilter AND index1 = 'cron_run' GROUP BY job ORDER BY job",
+          "rawQuery": true,
+          "format": "table",
+          "dateTimeType": "DATETIME",
+          "dateTimeColDataType": "timestamp",
+          "round": "0s",
+          "intervalFactor": 1
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {}
+    }
+  ]
+}
