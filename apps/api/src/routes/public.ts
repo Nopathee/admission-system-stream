@@ -17,7 +17,10 @@ publicRoutes.get('/programs', async (c) => {
     .from(programs)
     .where(eq(programs.active, true));
   const json = JSON.stringify(rows);
-  await c.env.CACHE.put(PROGRAMS_KEY, json, { expirationTtl: 60 });
+  // Answer first: the cache write must not add latency, and a failed one only means the next request reads D1 again.
+  c.executionCtx.waitUntil(
+    c.env.CACHE.put(PROGRAMS_KEY, json, { expirationTtl: 60 }).catch(() => console.warn(JSON.stringify({ msg: 'programs_cache_write_failed' }))),
+  );
   return c.body(json, 200, { 'content-type': 'application/json' });
 });
 

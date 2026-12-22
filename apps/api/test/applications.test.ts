@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { env } from 'cloudflare:test';
+import { env, createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import './helpers';
+import { app } from '../src/index';
 import { captureEnv, fetchApp, loginAs, postJson, WEB } from './auth-helpers';
 import type { Env } from '../src/env';
 
@@ -61,6 +62,41 @@ describe('applications', () => {
     expect(r.phase).toBe('OPEN');
     await env.DB.prepare('DELETE FROM rounds').run();
     expect(await (await fetchApp(e, '/api/rounds/current')).json()).toBeNull();
+  });
+
+  it('GET /api/programs answers before the cache write finishes, and survives a failed one', async () => {
+    const { env: e } = captureEnv();
+    let finishPut!: () => void;
+    const gate = new Promise<void>((r) => (finishPut = r));
+    const withPut = (put: KVNamespace['put']): Env => ({
+      ...e,
+      CACHE: { get: (k: string) => env.CACHE.get(k), put } as unknown as KVNamespace,
+    });
+    const call = (en: Env, ctx: ExecutionContext) =>
+      app.fetch(new Request('https://api.test/api/programs'), en, ctx);
+
+    const ctx = createExecutionContext();
+    const slow = withPut((async (k: string, v: string, o?: KVNamespacePutOptions) => {
+      await gate;
+      await env.CACHE.put(k, v, o);
+    }) as KVNamespace['put']);
+    const first = await Promise.race([
+      Promise.resolve(call(slow, ctx)),
+      new Promise<'blocked'>((r) => setTimeout(() => r('blocked'), 1000)),
+    ]);
+    finishPut();
+    expect(first).not.toBe('blocked');
+    expect((first as Response).status).toBe(200);
+    await waitOnExecutionContext(ctx);
+    expect(await env.CACHE.get('programs:active')).toContain('prog-cs');
+
+    await env.CACHE.delete('programs:active');
+    const ctx2 = createExecutionContext();
+    const failing = withPut((async () => {
+      throw new Error('kv down');
+    }) as KVNamespace['put']);
+    expect((await call(failing, ctx2)).status).toBe(200);
+    await waitOnExecutionContext(ctx2);
   });
 
   it('create → 201 DRAFT, encrypted national id at rest, masked in response', async () => {
