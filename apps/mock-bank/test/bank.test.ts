@@ -333,3 +333,8 @@ describe('UI', () => {
     }
   });
 });
+
+it('runs with global_fetch_strictly_public: without it Cloudflare blocks the webhook fetch to the web Worker (error 1042)', () => {
+  const { compatibilityFlags } = (globalThis as unknown as { Cloudflare: { compatibilityFlags: Record<string, boolean> } }).Cloudflare;
+  expect(compatibilityFlags.global_fetch_strictly_public).toBe(true);
+});
