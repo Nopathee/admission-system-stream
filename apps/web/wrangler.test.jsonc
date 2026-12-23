@@ -1,0 +1,8 @@
+// Test-only config for vitest-pool-workers: same Worker, no static assets (tests pass a fake ASSETS),
+// API service binding replaced by the stub in vitest.config.ts.
+{
+  "name": "admission-web-test",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-08-01",
+  "compatibility_flags": ["nodejs_compat"]
+}

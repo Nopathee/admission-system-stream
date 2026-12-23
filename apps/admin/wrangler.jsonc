@@ -1,0 +1,36 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "admission-admin",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-08-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  // Access protects the admission-admin(-env).<sub>.workers.dev hostname only; version preview URLs would
+  // serve the SPA outside Access (the api still demands a valid Access JWT, but keep them off anyway).
+  "preview_urls": false,
+
+  // The whole Worker (*.workers.dev) sits behind Cloudflare Access (GitHub IdP); Access adds
+  // Cf-Access-Jwt-Assertion, which the Worker forwards to the api unchanged.
+  // SPA built by `vite build` into ./dist. Only /api/* runs the Worker; every other path is a static asset
+  // (security headers for those come from dist/_headers, generated from worker/security-headers.ts).
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+
+  // Local dev: the api's ADMIN_ORIGIN is http://localhost:5174 (CSRF origin check on /api/admin/* mutations).
+  "dev": { "port": 5174 },
+
+  "services": [{ "binding": "API", "service": "admission-api" }],
+
+  "env": {
+    "staging": {
+      "services": [{ "binding": "API", "service": "admission-api-staging" }]
+    },
+    "production": {
+      "services": [{ "binding": "API", "service": "admission-api-production" }]
+    }
+  }
+}

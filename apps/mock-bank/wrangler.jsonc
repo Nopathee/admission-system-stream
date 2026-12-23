@@ -1,0 +1,56 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "admission-mock-bank",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-01",
+  // global_fetch_strictly_public: the webhook goes to another Worker on the same workers.dev zone; a plain fetch there fails with error 1042.
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "observability": { "enabled": true },
+
+  "vars": {
+    "ENVIRONMENT": "development",
+    "BILLER_ID": "010556999999901",
+    "WEBHOOK_URL": "http://localhost:5173/api/webhooks/mock-bank"
+  },
+
+  "d1_databases": [
+    { "binding": "DB", "database_name": "admission-bank-dev", "database_id": "00000000-0000-0000-0000-000000000000", "migrations_dir": "migrations" }
+  ],
+  "queues": {
+    "producers": [{ "binding": "WEBHOOK_JOBS", "queue": "webhook-jobs-dev" }],
+    "consumers": [{ "queue": "webhook-jobs-dev", "max_retries": 5 }]
+  },
+
+  "env": {
+    "staging": {
+      "name": "admission-mock-bank-staging",
+      "vars": {
+        "ENVIRONMENT": "staging",
+        "BILLER_ID": "010556999999901",
+        "WEBHOOK_URL": "https://admission-web-staging.nopathee-chan.workers.dev/api/webhooks/mock-bank"
+      },
+      "d1_databases": [
+        { "binding": "DB", "database_name": "admission-bank-staging", "database_id": "9b522932-1464-493d-a1b8-a0292772ad91", "migrations_dir": "migrations" }
+      ],
+      "queues": {
+        "producers": [{ "binding": "WEBHOOK_JOBS", "queue": "webhook-jobs-staging" }],
+        "consumers": [{ "queue": "webhook-jobs-staging", "max_retries": 5 }]
+      }
+    },
+    "production": {
+      "name": "admission-mock-bank-production",
+      "vars": {
+        "ENVIRONMENT": "production",
+        "BILLER_ID": "010556999999901",
+        "WEBHOOK_URL": "<fill-in: https://admission-web-production.<workers-subdomain>.workers.dev/api/webhooks/mock-bank>"
+      },
+      "d1_databases": [
+        { "binding": "DB", "database_name": "admission-bank-production", "database_id": "<fill-in: id from `wrangler d1 create admission-bank-production`>", "migrations_dir": "migrations" }
+      ],
+      "queues": {
+        "producers": [{ "binding": "WEBHOOK_JOBS", "queue": "webhook-jobs-production" }],
+        "consumers": [{ "queue": "webhook-jobs-production", "max_retries": 5 }]
+      }
+    }
+  }
+}

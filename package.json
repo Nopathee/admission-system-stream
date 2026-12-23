@@ -1,0 +1,26 @@
+{
+  "name": "admission-system",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.8.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "pnpm -r typecheck && tsc -p scripts/tsconfig.json",
+    "lint": "eslint .",
+    "test": "pnpm -r test",
+    "build": "pnpm --filter @adm/web --filter @adm/admin build",
+    "seed": "node --experimental-strip-types --no-warnings=ExperimentalWarning scripts/seed.ts",
+    "dev": "pnpm --parallel --filter \"./apps/*\" dev",
+    "db:migrate:local": "pnpm --filter @adm/api exec wrangler d1 migrations apply admission-dev --local && pnpm --filter @adm/mock-bank exec wrangler d1 migrations apply admission-bank-dev --local"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.17.0",
+    "@types/node": "^22",
+    "eslint": "^9.17.0",
+    "typescript": "^5.7.2",
+    "typescript-eslint": "^8.18.0",
+    "vitest": "^2.1.8"
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "admission-web",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-08-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+
+  // SPA built by `vite build` into ./dist. Only /api/* runs the Worker; every other path is a static asset
+  // (security headers for those come from dist/_headers, generated from worker/security-headers.ts).
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+
+  // Local dev: the api's WEB_ORIGIN and mock-bank's WEBHOOK_URL both point at http://localhost:5173.
+  "dev": { "port": 5173 },
+
+  "services": [{ "binding": "API", "service": "admission-api" }],
+
+  "env": {
+    "staging": {
+      "services": [{ "binding": "API", "service": "admission-api-staging" }]
+    },
+    "production": {
+      "services": [{ "binding": "API", "service": "admission-api-production" }]
+    }
+  }
+}
